@@ -19,9 +19,15 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
@@ -262,24 +268,79 @@ internal fun MappingEditorSurface(initial:MappingDraft,defaultSize:Int,defaultOp
     }
 }
 
-@Composable private fun MappingActionPicker(combo:Boolean,initial:List<MappingAction>,onClose:()->Unit,onSave:(List<MappingAction>)->Unit) {
-    var actions by remember {mutableStateOf(initial)};var category by remember {mutableIntStateOf(0)}
-    Surface(Modifier.fillMaxSize().testTag("mapping-key-picker")) {
-        Column(Modifier.fillMaxSize().padding(12.dp),verticalArrangement=Arrangement.spacedBy(6.dp)) {
-            Row(verticalAlignment=Alignment.CenterVertically) {TextButton(onClick=onClose) {Text("返回编辑")};Text(if(combo) "选择 2–4 个键盘或鼠标动作" else "选择一个按键",Modifier.weight(1f));if(combo) Button(enabled=actions.size in 2..4,onClick={onSave(actions)}) {Text("确认组合键")}}
-            if(combo) Row(Modifier.horizontalScroll(rememberScrollState())) {actions.forEach {action->InputChip(selected=true,onClick={actions=actions-action},label={Text("${action.label()} ×")})}}
-            if(actions.size>4) Text("原组合超过四个动作，请移除动作后确认",color=MaterialTheme.colorScheme.error)
-            Row {listOf("键盘","鼠标","功能键").forEachIndexed {index,label->FilterChip(category==index,onClick={category=index},label={Text(label)})}}
-            val choices=when(category) {
-                1->(1..3).map {MappingAction(MappingActionKind.Mouse,it)}+listOf(MappingAction(MappingActionKind.Wheel,1),MappingAction(MappingActionKind.Wheel,-1))
-                2->InputKeys.catalog.keys.filter {it in 0x70..0x87 || it<0x30}.map {MappingAction(MappingActionKind.Key,it)}
-                else->InputKeys.catalog.keys.map {MappingAction(MappingActionKind.Key,it)}
+@Composable internal fun MappingActionPicker(combo:Boolean,initial:List<MappingAction>,onClose:()->Unit,onSave:(List<MappingAction>)->Unit) {
+    var actions by remember {mutableStateOf(initial)}
+    var category by remember {mutableIntStateOf(0)}
+    val choose:(MappingAction)->Unit={action->
+        if(!combo) onSave(listOf(action))
+        else actions=if(action in actions) actions-action else if(actions.size<4) actions+action else actions
+    }
+    val allowed:(MappingAction)->Boolean={ !combo || it in actions || actions.size<4 }
+    Surface(Modifier.fillMaxSize().testTag("mapping-key-picker"),color=KeyboardColors.background,contentColor=KeyboardColors.text) {
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+        val previewHeight=(maxHeight*.19f).coerceIn(42.dp,80.dp)
+        val pickerWidth=maxWidth
+        Column(Modifier.fillMaxSize()) {
+            Box(Modifier.fillMaxWidth().height(44.dp)) {
+                IconButton(onClick=onClose,modifier=Modifier.align(Alignment.CenterStart)) {Icon(Icons.Outlined.ChevronLeft,"返回编辑")}
+                Row(Modifier.align(Alignment.Center).padding(start=48.dp,end=if(combo) 176.dp else 48.dp),verticalAlignment=Alignment.CenterVertically) {
+                    FittedKeyText(buildAnnotatedString {
+                        append("点击下方按键 ")
+                        withStyle(SpanStyle(color=KeyboardColors.accent)) {append(if(combo) "添加2~4个对应按键" else "添加对应按键")}
+                        append(if(combo) " 添加组合键" else " 到主屏")
+                    },maxSize=15)
+                }
+                if(combo) Row(Modifier.align(Alignment.CenterEnd).padding(end=10.dp),horizontalArrangement=Arrangement.spacedBy(12.dp)) {
+                    KeyboardKey("清空",Modifier.width(72.dp).height(30.dp).testTag("picker-clear"),onClick={actions=emptyList()})
+                    KeyboardKey("保存",Modifier.width(72.dp).height(30.dp).testTag("picker-save"),enabled=actions.size in 2..4,onClick={onSave(actions)})
+                }
             }
-            Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
-            choices.chunked(12).forEach {row->Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(4.dp)) {row.forEach {action->
-                OutlinedButton(enabled=!combo || action in actions || actions.size<4,onClick={if(!combo) onSave(listOf(action)) else actions=if(action in actions) actions-action else actions+action},modifier=Modifier.weight(1f),contentPadding=PaddingValues(2.dp)) {Text(action.label(),maxLines=2,style=MaterialTheme.typography.labelSmall)}
-            }}}
+            Row(Modifier.fillMaxWidth().height(previewHeight).background(KeyboardColors.header),
+                horizontalArrangement=Arrangement.Center,verticalAlignment=Alignment.CenterVertically) {
+                if(combo) {
+                    val slotCount=(actions.size+1).coerceIn(2,4)
+                    val slotWidth=((pickerWidth-44.dp*(slotCount-1))/slotCount).coerceIn(40.dp,70.dp)
+                    repeat(slotCount) {index->
+                        if(index>0) Text("＋",Modifier.padding(horizontal=10.dp),color=KeyboardColors.text,fontSize=22.sp)
+                        val action=actions.getOrNull(index)
+                        Box(Modifier.width(slotWidth).height(44.dp).clip(RoundedCornerShape(10.dp))
+                            .background(KeyboardColors.key)
+                            .drawBehind {if(index==actions.size) drawRoundRect(KeyboardColors.accent,
+                                cornerRadius=androidx.compose.ui.geometry.CornerRadius(10.dp.toPx()),
+                                style=Stroke(1.dp.toPx(),pathEffect=PathEffect.dashPathEffect(floatArrayOf(4.dp.toPx(),4.dp.toPx()))))}
+                            .clickable(enabled=action!=null) {if(action!=null) actions=actions-action}
+                            .testTag("picker-slot-$index").padding(4.dp),contentAlignment=Alignment.Center) {
+                            FittedKeyText(action?.label() ?: "请添加",maxSize=16)
+                        }
+                    }
+                }
             }
+            Row(Modifier.fillMaxWidth().height(46.dp).background(Color(0xFF29282E)),horizontalArrangement=Arrangement.spacedBy(32.dp)) {
+                (if(combo) listOf("主键盘","鼠标按键") else listOf("主键盘","鼠标按键与轮盘","功能键")).forEachIndexed {index,label->
+                    Column(Modifier.widthIn(min=82.dp).fillMaxHeight().clickable {category=index}.padding(horizontal=12.dp),
+                        verticalArrangement=Arrangement.SpaceBetween,horizontalAlignment=Alignment.CenterHorizontally) {
+                        Spacer(Modifier.height(3.dp))
+                        Text(label,color=if(category==index) KeyboardColors.accent else Color.Gray,fontSize=13.sp)
+                        Box(Modifier.fillMaxWidth().height(2.dp).background(if(category==index) KeyboardColors.accent else Color.Transparent))
+                    }
+                }
+            }
+            Box(Modifier.weight(1f).fillMaxWidth().padding(8.dp)) {
+                when(category) {
+                    0->MappingKeyboard(Modifier.fillMaxSize(),if(combo) actions.toSet() else emptySet(),allowed,choose)
+                    else->{
+                        val choices=if(category==1) (1..3).map {MappingAction(MappingActionKind.Mouse,it)}+
+                            listOf(MappingAction(MappingActionKind.Wheel,1),MappingAction(MappingActionKind.Wheel,-1))
+                        else InputKeys.catalog.keys.filter {it in 0x70..0x87 || it in listOf(0x1b,0x09,0x14,0x2c,0x91,0x13,0x5d)}.map {MappingAction(MappingActionKind.Key,it)}
+                        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(8.dp)) {
+                            choices.chunked(8).forEach {row->Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                                row.forEach {action->KeyboardKey(action.label(),Modifier.weight(1f).height(44.dp),allowed(action),combo && action in actions,onClick={choose(action)})}
+                            }}
+                        }
+                    }
+                }
+            }
+        }
         }
     }
 }

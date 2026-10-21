@@ -206,7 +206,7 @@ private fun RemoteSessionContent(c:ControllerCoordinator,s:ActiveRemoteSession,o
                 RailAction("显示桌面",Icons.Outlined.DesktopWindows,false,enabled) {c.sendShortcut(InputShortcut("desktop","显示桌面",0x44,meta=true))}
                 RailAction("所有窗口",Icons.Outlined.Window,false,enabled) {c.sendShortcut(InputShortcut("tasks","展示所有窗口",0x09,meta=true))}
             }
-        if(!pip && keyboard) Surface(Modifier.align(Alignment.BottomCenter).fillMaxWidth(),color=MaterialTheme.colorScheme.surface) {RemoteKeyboard(c,onClose={keyboard=false},onEdit={keyboard=false;panel=null;mappingEditing=true})}
+        if(!pip && keyboard) Surface(Modifier.align(Alignment.BottomCenter).fillMaxWidth(),color=MaterialTheme.colorScheme.surface) {RemoteKeyboard(c,onClose={keyboard=false})}
         if(!pip && mappingProfiles) MappingProfiles(c,onClose={mappingProfiles=false;panel=RemotePanel.Operation},onEdit={mappingProfiles=false;returnToProfiles=true;mappingEditing=true})
         if(!pip && mappingEditing) MappingEditorSurface(c.mappingDraft(),prefs.buttonSize,prefs.buttonOpacity,c::saveMappingDraft,onClose={mappingEditing=false;if(returnToProfiles) mappingProfiles=true else panel=RemotePanel.Operation})
         if(!pip && files) FileTransferScreen(c,onClose={files=false})

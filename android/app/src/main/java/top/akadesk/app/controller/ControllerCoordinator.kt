@@ -40,6 +40,14 @@ class ControllerCoordinator(context: Context) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val pairingStore = ControllerPairingStore(appContext)
     private val inputProfileStore = InputProfileStore(appContext)
+    private val keyboardShortcutStore = KeyboardShortcutStore(appContext)
+    var keyboardShortcuts by mutableStateOf(keyboardShortcutStore.load())
+        private set
+    fun saveKeyboardShortcuts(values: List<InputShortcut>): Boolean {
+        if (!keyboardShortcutStore.save(values)) return false
+        keyboardShortcuts = values.toList()
+        return true
+    }
     val fileTransfers = FileTransferController(appContext, ::toolRequest)
     private val remotePreferenceStore = RemoteControlPreferenceStore(appContext)
     var remotePreferences by mutableStateOf(remotePreferenceStore.load())

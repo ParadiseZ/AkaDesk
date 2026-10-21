@@ -1,84 +1,114 @@
 package top.akadesk.app.ui.home
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Cancel
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.unit.dp
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.unit.*
 import top.akadesk.app.controller.*
 
 @Composable
-fun RemoteKeyboard(coordinator: ControllerCoordinator, onClose: () -> Unit, onEdit: () -> Unit) {
-    var page by rememberSaveable { mutableIntStateOf(0) }
+fun RemoteKeyboard(coordinator: ControllerCoordinator, onClose: () -> Unit) {
+    var editing by rememberSaveable { mutableStateOf(false) }
+    var initialPage by rememberSaveable { mutableIntStateOf(0) }
+    DisposableEffect(coordinator) { onDispose { coordinator.releaseRemoteInput() } }
+    if (editing) {
+        InputMappingEditor(coordinator, onBack = { editing = false }, keyboardShortcuts = true)
+    } else RemoteKeyboardContent(coordinator.remoteInputReady && !coordinator.viewOnly && coordinator.inputForeground,
+        coordinator.keyboardShortcuts, coordinator::sendText, coordinator::sendShortcut, coordinator::releaseRemoteInput,
+        onClose, onEdit = { coordinator.releaseRemoteInput(); initialPage = 1; editing = true }, initialPage = initialPage)
+}
+
+@Composable
+internal fun RemoteKeyboardContent(enabled: Boolean, shortcuts: List<InputShortcut>, onText: (String) -> Boolean,
+    onShortcut: (InputShortcut) -> Unit, onRelease: () -> Unit, onClose: () -> Unit, onEdit: () -> Unit, initialPage: Int = 0) {
+    var page by rememberSaveable { mutableIntStateOf(initialPage) }
     var text by rememberSaveable { mutableStateOf("") }
-    var ctrl by rememberSaveable { mutableStateOf(false) }
-    var shift by rememberSaveable { mutableStateOf(false) }
-    var alt by rememberSaveable { mutableStateOf(false) }
-    var meta by rememberSaveable { mutableStateOf(false) }
-    val enabled = coordinator.remoteInputReady && !coordinator.viewOnly
-    Column(Modifier.fillMaxWidth().heightIn(max=260.dp).verticalScroll(rememberScrollState()).padding(8.dp), verticalArrangement=Arrangement.spacedBy(4.dp)) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement=Arrangement.SpaceEvenly) {
+    var error by remember { mutableStateOf<String?>(null) }
+    CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 30.dp) {
+    Column(Modifier.fillMaxWidth().heightIn(max = 290.dp).background(KeyboardColors.background).testTag("remote-keyboard")) {
+        Row(Modifier.fillMaxWidth().height(42.dp).background(KeyboardColors.header), verticalAlignment = Alignment.CenterVertically) {
             listOf("输入法", "快捷键", "电脑键盘").forEachIndexed { index, title ->
-                TextButton(onClick={page=index; coordinator.releaseRemoteInput()}) { Text(title, color=if(page==index) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface) }
+                Column(Modifier.weight(1f).fillMaxHeight().clickable { page = index; onRelease(); error = null },
+                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.SpaceBetween) {
+                    Spacer(Modifier.height(2.dp))
+                    Text(title, fontSize = 18.sp, color = if (page == index) KeyboardColors.accent else KeyboardColors.text)
+                    Box(Modifier.width(64.dp).height(2.dp).background(if (page == index) KeyboardColors.accent else KeyboardColors.header))
+                }
             }
-            TextButton(onClick=onClose) {Text("关闭")}
+            IconButton(onClick = { onRelease(); onClose() }, modifier = Modifier.size(42.dp)) {
+                Icon(Icons.Outlined.Cancel, "关闭键盘", tint = KeyboardColors.text, modifier = Modifier.size(26.dp))
+            }
         }
-        when(page) {
-            0 -> Row(Modifier.fillMaxWidth(), horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(value=text,onValueChange={text=it},label={Text("输入文字")},maxLines=2,modifier=Modifier.weight(1f))
-                Button(enabled=enabled && text.isNotEmpty() && text.toByteArray().size<=4096,onClick={if(coordinator.sendText(text)) text=""}) {Text("发送文字")}
-            }
-            1 -> {
-                TextButton(onClick=onEdit) {Text("编辑映射 · ${coordinator.selectedInputProfile}")}
-                val shortcuts = listOf(
-                    InputShortcut("switch","切换窗口",0x09,alt=true), InputShortcut("desktop","显示桌面",0x44,meta=true),
-                    InputShortcut("task","所有窗口",0x09,meta=true), InputShortcut("save","保存",0x53,ctrl=true),
-                    InputShortcut("cut","剪切",0x58,ctrl=true), InputShortcut("lock","锁屏",0x4c,meta=true),
-                    InputShortcut("manager","任务管理器",0x1b,ctrl=true,shift=true),
-                ) + coordinator.inputShortcuts
-                shortcuts.chunked(6).forEach { row ->
-                    Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(4.dp)) {
-                        row.forEach { key -> Button(onClick={coordinator.sendShortcut(key)},enabled=enabled,modifier=Modifier.weight(1f),contentPadding=PaddingValues(4.dp)) {Text(key.label, maxLines=1, style=MaterialTheme.typography.labelSmall)} }
-                    }
-                }
-            }
-            2 -> {
-                Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(4.dp)) {
-                    listOf("Ctrl", "Shift", "Alt", "Win").forEachIndexed { index, label ->
-                        val selected = listOf(ctrl,shift,alt,meta)[index]
-                        FilterChip(selected=selected,onClick={when(index){0->ctrl=!ctrl;1->shift=!shift;2->alt=!alt;3->meta=!meta}},label={Text(label)},modifier=Modifier.weight(1f))
-                    }
-                }
-                val rows = listOf(
-                    listOf(0x1b,0x70,0x71,0x72,0x73,0x74,0x75,0x76,0x77,0x78,0x79,0x7a,0x7b),
-                    listOf(0xc0,0x31,0x32,0x33,0x34,0x35,0x36,0x37,0x38,0x39,0x30,0xbd,0xbb,0x08),
-                    listOf(0x09,0x51,0x57,0x45,0x52,0x54,0x59,0x55,0x49,0x4f,0x50,0xdb,0xdd,0xdc),
-                    listOf(0x14,0x41,0x53,0x44,0x46,0x47,0x48,0x4a,0x4b,0x4c,0xba,0xde,0x0d),
-                    listOf(0x5a,0x58,0x43,0x56,0x42,0x4e,0x4d,0xbc,0xbe,0xbf,0x20),
-                    listOf(0x2c,0x91,0x13,0x2d,0x24,0x21,0x2e,0x23,0x22,0x25,0x26,0x28,0x27),
-                )
-                rows.forEach { row ->
-                    Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(3.dp)) {
-                        row.forEach { code ->
-                            Button(onClick={coordinator.sendShortcut(InputShortcut("keyboard",InputKeys.catalog[code] ?: "Key",code,ctrl,alt,shift,meta))},enabled=enabled,
-                                modifier=Modifier.weight(1f).height(32.dp).semantics {contentDescription=InputKeys.catalog[code] ?: ""}, contentPadding=PaddingValues(0.dp),shape=MaterialTheme.shapes.small) {
-                                Text(keyboardLabel(code),style=MaterialTheme.typography.labelSmall,maxLines=1)
-                            }
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 14.dp, vertical = 8.dp)) {
+            when (page) {
+                0 -> {
+                    Row(Modifier.fillMaxWidth().height(38.dp).testTag("keyboard-text-row"),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        BasicTextField(text, onValueChange = { text = it; error = null }, singleLine = true,
+                            textStyle = TextStyle(color = KeyboardColors.text, fontSize = 15.sp), cursorBrush = SolidColor(KeyboardColors.accent),
+                            modifier = Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(4.dp))
+                                .background(KeyboardColors.key).testTag("keyboard-text-input"),
+                            decorationBox = { input -> Box(Modifier.fillMaxSize().padding(horizontal = 10.dp), contentAlignment = Alignment.CenterStart) {
+                                if (text.isEmpty()) Text("输入文字", color = KeyboardColors.text.copy(alpha = .5f), fontSize = 15.sp)
+                                input()
+                            } })
+                        KeyboardKey("发送", Modifier.width(68.dp).fillMaxHeight().testTag("keyboard-send"),
+                            enabled = enabled && text.isNotEmpty() && text.toByteArray().size <= 4096 && '\u0000' !in text) {
+                            if (onText(text)) { text = ""; error = null } else error = "文字发送失败，请重试"
                         }
                     }
+                    if (text.toByteArray().size > 4096) Text("文字过长，请分段发送", color = MaterialTheme.colorScheme.error)
+                    error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                }
+                1 -> ShortcutKeys(shortcuts, enabled, onShortcut, onEdit)
+                2 -> ComputerKeyboard(enabled, onShortcut, onRelease)
+            }
+        }
+    }
+    }
+}
+
+@Composable
+private fun ShortcutKeys(shortcuts: List<InputShortcut>, enabled: Boolean, onShortcut: (InputShortcut) -> Unit, onEdit: () -> Unit) {
+    BoxWithConstraints(Modifier.fillMaxWidth().testTag("keyboard-shortcuts")) {
+        val columns = if (maxWidth >= 600.dp) 6 else if (maxWidth >= 400.dp) 4 else 3
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            (listOf<InputShortcut?>(null) + shortcuts).chunked(columns).forEach { row ->
+                Row(Modifier.fillMaxWidth().height(70.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    row.forEach { shortcut ->
+                        if (shortcut == null) Column(Modifier.weight(1f).fillMaxHeight().clickable(onClick = onEdit).testTag("keyboard-edit-shortcuts"),
+                            verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+                            Icon(Icons.Outlined.Edit, "编辑映射", tint = KeyboardColors.accent, modifier = Modifier.size(24.dp))
+                            Text("编辑映射", color = KeyboardColors.accent, fontSize = 14.sp)
+                        } else Column(Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(4.dp))
+                            .background(KeyboardColors.header).clickable(enabled = enabled) { onShortcut(shortcut) }
+                            .testTag("keyboard-shortcut-${shortcut.id}").padding(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically), horizontalAlignment = Alignment.CenterHorizontally) {
+                            FittedKeyText(shortcut.chordLabel().replace(" + ", "+"), Modifier.fillMaxWidth().weight(1f), maxSize = 19,
+                                color = KeyboardColors.text.copy(alpha = if (enabled) 1f else .45f))
+                            FittedKeyText(shortcut.label, Modifier.fillMaxWidth().weight(1f), maxSize = 18,
+                                color = KeyboardColors.text.copy(alpha = if (enabled) 1f else .45f))
+                        }
+                    }
+                    repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
                 }
             }
         }
     }
-}
-
-private fun keyboardLabel(code:Int):String=when(code) {
-    0x08->"⌫";0x14->"Caps";0x2c->"PrtSc";0x91->"ScrLk"
-    0x2d->"Ins";0x2e->"Del";0x21->"PgUp";0x22->"PgDn"
-    else->InputKeys.catalog[code] ?: ""
 }

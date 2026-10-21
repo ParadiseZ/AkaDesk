@@ -15,7 +15,9 @@ import top.akadesk.app.controller.*
 import java.util.UUID
 
 @Composable
-fun InputMappingEditor(coordinator: ControllerCoordinator, onBack: () -> Unit) {
+fun InputMappingEditor(coordinator: ControllerCoordinator, onBack: () -> Unit, keyboardShortcuts: Boolean = false) {
+    val values = if(keyboardShortcuts) coordinator.keyboardShortcuts else coordinator.inputShortcuts
+    fun save(values: List<InputShortcut>) = if(keyboardShortcuts) coordinator.saveKeyboardShortcuts(values) else coordinator.saveInputShortcuts(values)
     var editing by remember { mutableStateOf<InputShortcut?>(null) }
     var label by rememberSaveable { mutableStateOf("") }
     var key by rememberSaveable { mutableIntStateOf(0x0d) }
@@ -40,13 +42,14 @@ fun InputMappingEditor(coordinator: ControllerCoordinator, onBack: () -> Unit) {
     Column(Modifier.fillMaxSize().padding(16.dp).verticalScroll(rememberScrollState()), verticalArrangement=Arrangement.spacedBy(8.dp)) {
         Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween) {
             TextButton(onClick=onBack) { Text("返回") }
-            Text("按键映射", style=MaterialTheme.typography.titleLarge)
+            Text(if(keyboardShortcuts) "快捷键" else "按键映射", style=MaterialTheme.typography.titleLarge)
             TextButton(onClick={
-                if (coordinator.saveInputShortcuts(InputKeys.defaults())) resetEditor()
+                if (save(if(keyboardShortcuts) InputKeys.keyboardDefaults() else InputKeys.defaults())) resetEditor()
                 else error="保存失败，请重试"
             }) { Text("重置") }
         }
         Text("保存常用按键或组合键，在远程键盘中点按发送。最多 30 个。")
+        if(!keyboardShortcuts) {
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement=Arrangement.spacedBy(6.dp)) {
             coordinator.inputProfileNames.forEach { name ->
                 FilterChip(selected=name==coordinator.selectedInputProfile, onClick={coordinator.selectInputProfile(name); resetEditor()}, label={Text(name)})
@@ -56,13 +59,14 @@ fun InputMappingEditor(coordinator: ControllerCoordinator, onBack: () -> Unit) {
             OutlinedTextField(value=newProfile,onValueChange={newProfile=it.take(32)},label={Text("新方案名称")},singleLine=true,modifier=Modifier.weight(1f))
             TextButton(onClick={if(coordinator.createInputProfile(newProfile)) {newProfile=""; resetEditor()} else error="名称重复或已达到 20 个方案"},enabled=newProfile.isNotBlank()) {Text("创建")}
         }
-        coordinator.inputShortcuts.forEach { value ->
+        }
+        values.forEach { value ->
             Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween) {
                 TextButton(onClick={ editing=value; label=value.label; key=value.key; ctrl=value.ctrl; alt=value.alt; shift=value.shift; meta=value.meta; error=null }) {
                     Text("${value.label} · ${value.chordLabel()}")
                 }
                 TextButton(onClick={
-                    if (coordinator.saveInputShortcuts(coordinator.inputShortcuts.filterNot {it.id==value.id})) {
+                    if (save(values.filterNot {it.id==value.id})) {
                         if (editing?.id == value.id) resetEditor()
                     } else error="保存失败，请重试"
                 }) { Text("删除") }
@@ -86,10 +90,9 @@ fun InputMappingEditor(coordinator: ControllerCoordinator, onBack: () -> Unit) {
         Row {
             Button(enabled=label.isNotBlank(),onClick={
                 val next=InputShortcut(editing?.id ?: UUID.randomUUID().toString(),label.trim(),key,ctrl,alt,shift,meta)
-                val values = if (editing == null) coordinator.inputShortcuts + next
-                    else coordinator.inputShortcuts.map { if (it.id == next.id) next else it }
-                if(coordinator.saveInputShortcuts(values)) resetEditor()
-                else error=if(values.size>30) "最多保存 30 个映射" else "保存失败，请重试"
+                val updated = if (editing == null) values + next else values.map { if (it.id == next.id) next else it }
+                if(save(updated)) resetEditor()
+                else error=if(updated.size>30) "最多保存 30 个映射" else "保存失败，请重试"
             }) { Text("保存") }
             TextButton(onClick=::resetEditor) { Text("新增") }
         }
@@ -99,38 +102,12 @@ fun InputMappingEditor(coordinator: ControllerCoordinator, onBack: () -> Unit) {
 
 @Composable
 fun RemoteKeyboardSheet(coordinator: ControllerCoordinator, onDismiss: () -> Unit) {
-    var text by rememberSaveable { mutableStateOf("") }
-    var editor by rememberSaveable { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
     DisposableEffect(coordinator) {
         coordinator.editingLocalInput=true
         coordinator.releaseRemoteInput()
         onDispose { coordinator.editingLocalInput=false; coordinator.releaseRemoteInput() }
     }
     ModalBottomSheet(onDismissRequest=onDismiss) {
-        if(editor) InputMappingEditor(coordinator,onBack={editor=false})
-        else Column(Modifier.padding(16.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(8.dp)) {
-            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween) {
-                Text("电脑键盘",style=MaterialTheme.typography.titleLarge)
-                TextButton(onClick={editor=true}) {Text("编辑映射")}
-            }
-            OutlinedTextField(value=text,onValueChange={text=it},label={Text("输入文字")},modifier=Modifier.fillMaxWidth(),maxLines=3)
-            Button(enabled=coordinator.remoteInputReady && text.isNotEmpty() && text.toByteArray().size<=4096 && '\u0000' !in text,
-                onClick={ if(coordinator.sendText(text)) {text="";error=null} else error="文字发送失败，请重试" }) {Text("发送文字")}
-            if(text.toByteArray().size>4096) Text("文字过长，请分段发送",color=MaterialTheme.colorScheme.error)
-            coordinator.inputShortcuts.chunked(4).forEach { group ->
-                Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(6.dp)) {
-                    group.forEach { value -> OutlinedButton(modifier=Modifier.weight(1f),enabled=coordinator.remoteInputReady,onClick={coordinator.sendShortcut(value)}) {Text(value.label)} }
-                }
-            }
-            Row(Modifier.horizontalScroll(rememberScrollState())) {
-                TextButton(onClick={coordinator.scrollInput(0f,1f)},enabled=coordinator.remoteInputReady) {Text("滚轮 ↑")}
-                TextButton(onClick={coordinator.scrollInput(0f,-1f)},enabled=coordinator.remoteInputReady) {Text("滚轮 ↓")}
-                TextButton(onClick={coordinator.scrollInput(-1f,0f)},enabled=coordinator.remoteInputReady) {Text("横滚 ←")}
-                TextButton(onClick={coordinator.scrollInput(1f,0f)},enabled=coordinator.remoteInputReady) {Text("横滚 →")}
-            }
-            error?.let {Text(it,color=MaterialTheme.colorScheme.error)}
-            Text("点按或拖动电脑画面操作左键；右键从底部工具栏发送。",style=MaterialTheme.typography.bodySmall)
-        }
+        RemoteKeyboard(coordinator, onClose=onDismiss)
     }
 }

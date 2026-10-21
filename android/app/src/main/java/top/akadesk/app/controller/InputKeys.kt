@@ -59,7 +59,9 @@ object InputKeys {
         0xba to ";", 0xbb to "=", 0xbc to ",", 0xbd to "-", 0xbe to ".", 0xbf to "/",
         0xc0 to "`", 0xdb to "[", 0xdc to "\\", 0xdd to "]", 0xde to "'",
     ) + (0x41..0x5a).associateWith { it.toChar().toString() } + (0x30..0x39).associateWith { it.toChar().toString() } +
-        (0x70..0x87).associateWith { "F${it-0x6f}" } + mapOf(0x10 to "Shift",0x11 to "Ctrl",0x12 to "Alt",0x5b to "Win")
+        (0x70..0x87).associateWith { "F${it-0x6f}" } + mapOf(0x10 to "Shift",0x11 to "Ctrl",0x12 to "Alt",0x5b to "Win",0x5d to "Menu",
+            0x90 to "Num Lock",0x6f to "Num /",0x6a to "Num *",0x6d to "Num -",0x6b to "Num +",0x6e to "Num .") +
+        (0x60..0x69).associateWith { "Num ${it-0x60}" }
     fun valid(shortcut: InputShortcut): Boolean = shortcut.id.isNotBlank() && shortcut.id.length<=64 &&
         shortcut.label.isNotBlank() && shortcut.label.length<=32 && shortcut.key in catalog &&
         shortcut.actions.size<=4 && shortcut.actions.all {it.valid()} && shortcut.actions.distinct().size==shortcut.actions.size &&
@@ -73,6 +75,15 @@ object InputKeys {
         InputShortcut("enter","Enter",0x0d), InputShortcut("esc","Esc",0x1b), InputShortcut("tab","Tab",0x09),
         InputShortcut("backspace","退格",0x08), InputShortcut("left","←",0x25), InputShortcut("up","↑",0x26),
         InputShortcut("right","→",0x27), InputShortcut("down","↓",0x28),
+    )
+    fun keyboardDefaults() = listOf(
+        InputShortcut("switch","切换窗口",0x09,alt=true), InputShortcut("caps","大小写锁定",0x14),
+        InputShortcut("copy","复制",0x43,ctrl=true), InputShortcut("paste","粘贴",0x56,ctrl=true),
+        InputShortcut("cut","剪切",0x58,ctrl=true), InputShortcut("select","全选",0x41,ctrl=true),
+        InputShortcut("undo","撤销",0x5a,ctrl=true), InputShortcut("save","保存",0x53,ctrl=true),
+        InputShortcut("start","开始",0x5b), InputShortcut("desktop","显示桌面",0x44,meta=true),
+        InputShortcut("task","所有窗口",0x09,meta=true), InputShortcut("lock","锁屏",0x4c,meta=true),
+        InputShortcut("manager","任务管理器",0x1b,ctrl=true,shift=true),
     )
     // Android hardware-key codes -> Windows virtual keys; Android system keys stay local.
     fun fromAndroid(code: Int): Int? = when(code) {
