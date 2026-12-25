@@ -10,7 +10,8 @@ use crate::video::SharedVideoStreamState;
 use prost::bytes::Bytes;
 use prost::Message;
 use rtp_video::{
-    is_keyframe_request, RtpVideoPacketizer, VIDEO_CHANNEL_LABEL, VIDEO_CHANNEL_PROTOCOL,
+    is_keyframe_request, BweController, ReceiverFeedback, RtpVideoPacketizer, VIDEO_CHANNEL_LABEL,
+    VIDEO_CHANNEL_PROTOCOL,
 };
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -105,12 +106,26 @@ pub fn spawn_webrtc_transport_loop(
             }
         };
 
-        let has_audio = sessions.lock().ok().is_some_and(|registry| {
-            registry
-                .active
-                .as_ref()
-                .is_some_and(|s| s.session_id.0 == session_id && s.audio.is_some())
-        });
+        let (has_audio, configured_bitrate_kbps) = sessions
+            .lock()
+            .ok()
+            .and_then(|registry| {
+                let s = registry
+                    .active
+                    .as_ref()
+                    .filter(|s| s.session_id.0 == session_id)?;
+                Some((
+                    s.audio.is_some(),
+                    s.video
+                        .as_ref()
+                        .map(|v| v.bitrate_kbps)
+                        .filter(|&b| b > 0)
+                        .unwrap_or(2_500),
+                ))
+            })
+            .unwrap_or((false, 2_500));
+        let bwe = Arc::new(Mutex::new(BweController::new(configured_bitrate_kbps)));
+        let bwe_for_messages = Arc::clone(&bwe);
         let startup_result = runtime.block_on(async {
             // Route A: WebRTC handles ICE/DTLS + Opus audio + SCTP data channels.
             // Video frames (HEVC/H.264) flow over the unreliable, unordered `video` data channel.
@@ -269,7 +284,9 @@ pub fn spawn_webrtc_transport_loop(
                     VIDEO_CHANNEL_LABEL,
                     Some(RTCDataChannelInit {
                         ordered: Some(false),
-                        max_retransmits: Some(0),
+                        // PR-SCTP unordered + 1 fast retransmit recovers isolated Wi-Fi packet loss
+                        // on large keyframes without introducing head-of-line blocking.
+                        max_retransmits: Some(1),
                         protocol: Some(VIDEO_CHANNEL_PROTOCOL.to_string()),
                         ..Default::default()
                     }),
@@ -298,13 +315,35 @@ pub fn spawn_webrtc_transport_loop(
             {
                 let video_streams_msg = Arc::clone(&video_streams);
                 let id_msg = session_id.clone();
+                let dc_weak = Arc::downgrade(&video_channel);
                 video_channel.on_message(Box::new(move |message| {
                     let video_streams = Arc::clone(&video_streams_msg);
+                    let bwe = Arc::clone(&bwe_for_messages);
                     let id = id_msg.clone();
+                    let dc_weak = dc_weak.clone();
                     Box::pin(async move {
-                        if !message.is_string && is_keyframe_request(&message.data) {
+                        if message.is_string {
+                            return;
+                        }
+                        if is_keyframe_request(&message.data) {
                             if let Ok(mut stream_state) = video_streams.lock() {
                                 let _ = stream_state.request_keyframe(&id);
+                            }
+                            return;
+                        }
+                        if let Some(feedback) = ReceiverFeedback::decode(&message.data) {
+                            let buffered = match dc_weak.upgrade() {
+                                Some(dc) => dc.buffered_amount().await,
+                                None => 0,
+                            };
+                            let next_kbps = bwe
+                                .lock()
+                                .ok()
+                                .and_then(|mut ctrl| ctrl.on_feedback(feedback, buffered));
+                            if let Some(kbps) = next_kbps {
+                                if let Ok(mut stream_state) = video_streams.lock() {
+                                    stream_state.set_bwe_bitrate_kbps(&id, kbps);
+                                }
                             }
                         }
                     })
@@ -557,8 +596,7 @@ pub fn spawn_webrtc_transport_loop(
         let mut ever_connected = false;
         let mut keyframe_request_inflight = false;
         let mut keyframe_request_updated_at_ms = 0i64;
-        let mut post_start_keyframe_pending = false;
-        let mut post_start_keyframe_request_updated_at_ms = 0i64;
+        let mut post_start_keyframe_sent = false;
 
         loop {
             let keep_running = sessions
@@ -588,8 +626,7 @@ pub fn spawn_webrtc_transport_loop(
                 media_stream_started = false;
                 keyframe_request_inflight = false;
                 keyframe_request_updated_at_ms = 0;
-                post_start_keyframe_pending = false;
-                post_start_keyframe_request_updated_at_ms = 0;
+                post_start_keyframe_sent = false;
             }
 
             if !remote_answer_applied {
@@ -667,6 +704,7 @@ pub fn spawn_webrtc_transport_loop(
                         &transport_status,
                         &sessions,
                         &video_streams,
+                        &bwe,
                         &session_id,
                     ) {
                         if let Ok(mut stream_state) = video_streams.lock() {
@@ -683,14 +721,12 @@ pub fn spawn_webrtc_transport_loop(
                     media_stream_started = true;
                     keyframe_request_inflight = false;
                     keyframe_request_updated_at_ms = 0;
-                    if request_post_start_keyframe(
-                        &video_streams,
-                        &session_id,
-                        post_start_keyframe_pending,
-                        post_start_keyframe_request_updated_at_ms,
-                    ) {
-                        post_start_keyframe_pending = true;
-                        post_start_keyframe_request_updated_at_ms = crate::pairing::now_ms();
+                    if !post_start_keyframe_sent {
+                        if let Ok(mut stream_state) = video_streams.lock() {
+                            if stream_state.request_keyframe(&session_id) {
+                                post_start_keyframe_sent = true;
+                            }
+                        }
                     }
                 } else if media_send_ready_now
                     && !media_stream_started
@@ -705,17 +741,6 @@ pub fn spawn_webrtc_transport_loop(
                             keyframe_request_updated_at_ms = crate::pairing::now_ms();
                         }
                     }
-                } else if media_send_ready_now
-                    && media_stream_started
-                    && request_post_start_keyframe(
-                        &video_streams,
-                        &session_id,
-                        post_start_keyframe_pending,
-                        post_start_keyframe_request_updated_at_ms,
-                    )
-                {
-                    post_start_keyframe_pending = true;
-                    post_start_keyframe_request_updated_at_ms = crate::pairing::now_ms();
                 }
             }
 
@@ -723,10 +748,6 @@ pub fn spawn_webrtc_transport_loop(
                 Ok(packet)
                     if remote_answer_applied && media_send_ready_now && media_stream_started =>
                 {
-                    if packet.is_keyframe {
-                        post_start_keyframe_pending = false;
-                        post_start_keyframe_request_updated_at_ms = 0;
-                    }
                     if let Err(err) = write_video_packet(
                         &runtime,
                         &video_channel,
@@ -734,6 +755,7 @@ pub fn spawn_webrtc_transport_loop(
                         &mut packetizer,
                         &transport_status,
                         &video_streams,
+                        &bwe,
                     ) {
                         if let Ok(mut stream_state) = video_streams.lock() {
                             stream_state
@@ -767,6 +789,7 @@ pub fn spawn_webrtc_transport_loop(
                             &transport_status,
                             &sessions,
                             &video_streams,
+                            &bwe,
                             &session_id,
                         ) {
                             if let Ok(mut stream_state) = video_streams.lock() {
@@ -783,14 +806,12 @@ pub fn spawn_webrtc_transport_loop(
                         media_stream_started = true;
                         keyframe_request_inflight = false;
                         keyframe_request_updated_at_ms = 0;
-                        if request_post_start_keyframe(
-                            &video_streams,
-                            &session_id,
-                            post_start_keyframe_pending,
-                            post_start_keyframe_request_updated_at_ms,
-                        ) {
-                            post_start_keyframe_pending = true;
-                            post_start_keyframe_request_updated_at_ms = crate::pairing::now_ms();
+                        if !post_start_keyframe_sent {
+                            if let Ok(mut stream_state) = video_streams.lock() {
+                                if stream_state.request_keyframe(&session_id) {
+                                    post_start_keyframe_sent = true;
+                                }
+                            }
                         }
                     }
                 }
@@ -875,23 +896,6 @@ fn should_request_startup_keyframe(
         || crate::pairing::now_ms().saturating_sub(keyframe_request_updated_at_ms) >= 500
 }
 
-fn request_post_start_keyframe(
-    video_streams: &SharedVideoStreamState,
-    session_id: &str,
-    post_start_keyframe_pending: bool,
-    post_start_keyframe_request_updated_at_ms: i64,
-) -> bool {
-    if post_start_keyframe_pending
-        && crate::pairing::now_ms().saturating_sub(post_start_keyframe_request_updated_at_ms) < 500
-    {
-        return false;
-    }
-    if let Ok(mut stream_state) = video_streams.lock() {
-        return stream_state.request_keyframe(session_id);
-    }
-    false
-}
-
 fn flush_pending_packets(
     runtime: &tokio::runtime::Runtime,
     video_channel: &Arc<RTCDataChannel>,
@@ -900,6 +904,7 @@ fn flush_pending_packets(
     transport_status: &SharedTransportStatusState,
     sessions: &SharedSessionRegistry,
     video_streams: &SharedVideoStreamState,
+    bwe: &Arc<Mutex<BweController>>,
     session_id: &str,
 ) -> Result<(), String> {
     while let Some(packet) = pending_packets.pop_front() {
@@ -910,6 +915,7 @@ fn flush_pending_packets(
             packetizer,
             transport_status,
             video_streams,
+            bwe,
         )
         .map_err(|err| format!("flush buffered video packet failed: {err}"))?;
     }
@@ -1035,8 +1041,18 @@ fn write_video_packet(
     packetizer: &mut RtpVideoPacketizer,
     transport_status: &SharedTransportStatusState,
     video_streams: &SharedVideoStreamState,
+    bwe: &Arc<Mutex<BweController>>,
 ) -> Result<(), String> {
     let buffered = runtime.block_on(video_channel.buffered_amount());
+    if let Some(next_kbps) = bwe
+        .lock()
+        .ok()
+        .and_then(|mut ctrl| ctrl.on_buffer_pressure(buffered))
+    {
+        if let Ok(mut stream_state) = video_streams.lock() {
+            stream_state.set_bwe_bitrate_kbps(&packet.session_id, next_kbps);
+        }
+    }
     if buffered > MAX_VIDEO_BUFFERED_AMOUNT && !packet.is_keyframe {
         if let Ok(mut stream_state) = video_streams.lock() {
             let _ = stream_state.request_keyframe(&packet.session_id);
@@ -1050,10 +1066,15 @@ fn write_video_packet(
         packet.created_at_ms,
         packet.is_keyframe,
     )?;
+    let should_pace = messages.len() > 12;
     runtime
         .block_on(async {
-            for msg in messages {
+            for (idx, msg) in messages.into_iter().enumerate() {
                 video_channel.send(&Bytes::from(msg)).await?;
+                // Spread large frame bursts gently to prevent UDP/SO_RCVBUF microburst drops.
+                if should_pace && (idx + 1) % 4 == 0 {
+                    tokio::time::sleep(Duration::from_micros(750)).await;
+                }
             }
             Ok::<(), webrtc::Error>(())
         })

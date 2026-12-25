@@ -83,6 +83,8 @@ pub struct VideoStreamState {
     recent_packets: VecDeque<EncodedVideoPacket>,
     subscribers: Vec<PacketSubscriber>,
     keyframe_requested: bool,
+    pending_bitrate_kbps: Option<u32>,
+    configured_bitrate_kbps: u32,
     snapshot: VideoStreamSnapshot,
 }
 
@@ -473,6 +475,11 @@ pub fn spawn_video_streaming_loop(
                 }
 
                 if let Ok(mut stream_state) = video_streams.lock() {
+                    if let Some(target_kbps) = stream_state.take_bwe_bitrate_kbps(&session_id) {
+                        if encoder.set_bitrate_kbps(target_kbps) {
+                            active_bitrate = target_kbps;
+                        }
+                    }
                     if stream_state.take_keyframe_request(&session_id) {
                         encoder.request_keyframe();
                         force_frame = true;
@@ -726,11 +733,34 @@ impl VideoStreamState {
         self.recent_packets.clear();
         self.subscribers.clear();
         self.keyframe_requested = false;
+        self.pending_bitrate_kbps = None;
+        self.configured_bitrate_kbps = 0;
         self.snapshot = VideoStreamSnapshot {
             session_id,
             updated_at_ms: now_ms(),
             ..VideoStreamSnapshot::default()
         };
+    }
+
+    pub fn set_configured_bitrate_kbps(&mut self, session_id: &str, bitrate_kbps: u32) {
+        if self.active_session_id.as_deref() != Some(session_id) {
+            return;
+        }
+        self.configured_bitrate_kbps = bitrate_kbps;
+    }
+
+    pub fn set_bwe_bitrate_kbps(&mut self, session_id: &str, bitrate_kbps: u32) {
+        if self.active_session_id.as_deref() != Some(session_id) {
+            return;
+        }
+        self.pending_bitrate_kbps = Some(bitrate_kbps);
+    }
+
+    pub fn take_bwe_bitrate_kbps(&mut self, session_id: &str) -> Option<u32> {
+        if self.active_session_id.as_deref() != Some(session_id) {
+            return None;
+        }
+        self.pending_bitrate_kbps.take()
     }
 
     pub fn set_encoder_info(&mut self, session_id: &str, codec_label: String, encoder_name: String) {

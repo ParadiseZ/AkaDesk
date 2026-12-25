@@ -2,6 +2,7 @@ package top.akadesk.app.controller
 
 import akadesk.v1.VideoCodec
 import java.nio.ByteBuffer
+import java.util.TreeMap
 
 internal data class ReassembledAccessUnit(
     val codec: VideoCodec,
@@ -15,16 +16,49 @@ internal data class RtpReceiverCounters(
     val packetsLost: Long,
     val bytesReceived: Long,
     val keyframesReceived: Long,
+    val jitterMs: Double,
 )
+
+internal data class ReceiverFeedback(
+    val receivedBps: Long,
+    val lossPermille: Int,
+    val jitterMs: Int,
+    val targetBitrateKbps: Int = 0,
+) {
+    fun encode(): ByteArray {
+        val out = ByteArray(13)
+        out[0] = RtpVideoDepacketizer.MSG_RECEIVER_FEEDBACK
+        val bps = receivedBps.coerceIn(0L, 0xFFFF_FFFFL)
+        out[1] = ((bps shr 24) and 0xFFL).toByte()
+        out[2] = ((bps shr 16) and 0xFFL).toByte()
+        out[3] = ((bps shr 8) and 0xFFL).toByte()
+        out[4] = (bps and 0xFFL).toByte()
+        val loss = lossPermille.coerceIn(0, 1000)
+        out[5] = ((loss shr 8) and 0xFF).toByte()
+        out[6] = (loss and 0xFF).toByte()
+        val jitter = jitterMs.coerceIn(0, 0xFFFF)
+        out[7] = ((jitter shr 8) and 0xFF).toByte()
+        out[8] = (jitter and 0xFF).toByte()
+        val cap = targetBitrateKbps.coerceAtLeast(0)
+        out[9] = ((cap shr 24) and 0xFF).toByte()
+        out[10] = ((cap shr 16) and 0xFF).toByte()
+        out[11] = ((cap shr 8) and 0xFF).toByte()
+        out[12] = (cap and 0xFF).toByte()
+        return out
+    }
+}
 
 /**
  * Route A custom video depacketizer for `akadesk.video.v1` DataChannel messages.
- * Mirrors `desktop/host/runtime/src/transport/rtp_video.rs` (RFC 7798 HEVC & RFC 6184 H.264).
+ * Supports RFC 7798 (HEVC) & RFC 6184 (H.264), adaptive out-of-order jitter buffering,
+ * throttled PLI keyframe requests, and periodic AIMD receiver feedback (`0x03`).
  */
 internal class RtpVideoDepacketizer(
     private val nowMs: () -> Long = System::currentTimeMillis,
     private val keyframeRequestMinIntervalMs: Long = 200L,
+    private val feedbackIntervalMs: Long = 250L,
     private val onKeyframeRequest: () -> Unit = {},
+    private val onReceiverFeedback: (ReceiverFeedback) -> Unit = {},
 ) {
     companion object {
         const val VIDEO_CHANNEL_LABEL = "video"
@@ -32,14 +66,20 @@ internal class RtpVideoDepacketizer(
 
         const val MSG_VIDEO_RTP: Byte = 0x01
         const val MSG_KEYFRAME_REQUEST: Byte = 0x02
+        const val MSG_RECEIVER_FEEDBACK: Byte = 0x03
 
         const val CODEC_ID_H264: Int = 1
         const val CODEC_ID_HEVC: Int = 2
 
         const val FLAG_KEYFRAME: Int = 0x01
+        const val FLAG_FRAME_START: Int = 0x02
 
         const val FRAME_PREFIX_LEN = 3
         const val RTP_HEADER_LEN = 12
+
+        private const val MAX_REORDER_FRAMES = 6
+        private const val BASE_REORDER_WAIT_MS = 25.0
+        private const val MAX_REORDER_WAIT_MS = 80.0
 
         fun encodeKeyframeRequest(): ByteArray = byteArrayOf(MSG_KEYFRAME_REQUEST)
 
@@ -80,17 +120,67 @@ internal class RtpVideoDepacketizer(
             }
             return null
         }
+
+        private fun seqDiff(a: Int, b: Int): Int {
+            var d = (a - b) and 0xFFFF
+            if (d >= 0x8000) d -= 0x10000
+            return d
+        }
     }
 
-    private var currentCodec: VideoCodec? = null
-    private var currentTimestamp: Long = -1L
-    private var currentKeyframe = false
-    private var lastSeq: Int = -1
-    private val assembly = ByteArrayBuilder()
-    private val fuBuffer = ByteArrayBuilder()
+    private class FrameBucket(
+        val codec: VideoCodec,
+        val timestamp: Long,
+        var isKeyframe: Boolean,
+        val firstSeenMs: Long,
+    ) {
+        var firstSeq: Int? = null
+        var endSeq: Int? = null
+        val packets = HashMap<Int, ByteArray>()
+
+        fun isComplete(): Boolean {
+            val start = firstSeq ?: return false
+            val end = endSeq ?: return false
+            val expected = ((end - start) and 0xFFFF) + 1
+            return expected > 0 && packets.size == expected
+        }
+
+        fun orderedPayloads(): List<ByteArray>? {
+            val start = firstSeq ?: return null
+            val end = endSeq ?: return null
+            val count = ((end - start) and 0xFFFF) + 1
+            val out = ArrayList<ByteArray>(count)
+            for (offset in 0 until count) {
+                val seq = (start + offset) and 0xFFFF
+                out.add(packets[seq] ?: return null)
+            }
+            return out
+        }
+
+        fun estimatedLostCount(): Int {
+            val start = firstSeq
+            val end = endSeq
+            return if (start != null && end != null) {
+                ((((end - start) and 0xFFFF) + 1) - packets.size).coerceAtLeast(1)
+            } else {
+                1
+            }
+        }
+    }
+
+    private val buckets = ArrayList<FrameBucket>()
     private var waitingForKeyframe = false
-    private var damaged = false
     private var lastKeyframeRequestMs = 0L
+
+    // RFC 3550 interarrival jitter estimator (in ms).
+    private var lastTransitMs: Double? = null
+    private var smoothedJitterMs = 0.0
+
+    // Periodic feedback window counters.
+    private var windowStartedMs = 0L
+    private var windowBytes = 0L
+    private var windowPackets = 0L
+    private var windowLost = 0L
 
     @Volatile
     private var packetsReceived = 0L
@@ -109,17 +199,24 @@ internal class RtpVideoDepacketizer(
         packetsLost = packetsLost,
         bytesReceived = bytesReceived,
         keyframesReceived = keyframesReceived,
+        jitterMs = smoothedJitterMs,
     )
 
+    fun targetReorderWaitMs(): Long {
+        return (BASE_REORDER_WAIT_MS + 2.0 * smoothedJitterMs)
+            .coerceIn(BASE_REORDER_WAIT_MS, MAX_REORDER_WAIT_MS)
+            .toLong()
+    }
+
     fun reset() {
-        currentCodec = null
-        currentTimestamp = -1L
-        currentKeyframe = false
-        lastSeq = -1
-        assembly.clear()
-        fuBuffer.clear()
+        buckets.clear()
         waitingForKeyframe = true
-        damaged = false
+        lastTransitMs = null
+        smoothedJitterMs = 0.0
+        windowStartedMs = 0L
+        windowBytes = 0L
+        windowPackets = 0L
+        windowLost = 0L
     }
 
     fun pushBuffer(buffer: ByteBuffer): ReassembledAccessUnit? {
@@ -133,7 +230,9 @@ internal class RtpVideoDepacketizer(
             return null
         }
         val codec = wireIdToCodec(msg[1].toInt() and 0xFF) ?: return null
-        val isKeyframe = ((msg[2].toInt() and 0xFF) and FLAG_KEYFRAME) != 0
+        val flags = msg[2].toInt() and 0xFF
+        val isKeyframe = (flags and FLAG_KEYFRAME) != 0
+        val isFrameStart = (flags and FLAG_FRAME_START) != 0
 
         val marker = ((msg[FRAME_PREFIX_LEN + 1].toInt() and 0xFF) and 0x80) != 0
         val seq = ((msg[FRAME_PREFIX_LEN + 2].toInt() and 0xFF) shl 8) or
@@ -143,86 +242,133 @@ internal class RtpVideoDepacketizer(
             ((msg[FRAME_PREFIX_LEN + 6].toLong() and 0xFFL) shl 8) or
             (msg[FRAME_PREFIX_LEN + 7].toLong() and 0xFFL)
         val payloadOffset = FRAME_PREFIX_LEN + RTP_HEADER_LEN
-        val payloadLen = msg.size - payloadOffset
+        val payload = msg.copyOfRange(payloadOffset, msg.size)
 
+        val now = nowMs()
+        if (windowStartedMs == 0L) windowStartedMs = now
         packetsReceived++
         bytesReceived += msg.size.toLong()
+        windowBytes += msg.size.toLong()
+        windowPackets++
 
-        if (lastSeq >= 0) {
-            val expected = (lastSeq + 1) and 0xFFFF
-            if (seq != expected) {
-                val gap = (seq - expected) and 0xFFFF
-                if (gap in 1..32767) {
-                    packetsLost += gap.toLong()
+        // Update RFC 3550 interarrival jitter estimator (90 kHz RTP clock -> ms).
+        val transitMs = now.toDouble() - (timestamp.toDouble() / 90.0)
+        val prevTransit = lastTransitMs
+        if (prevTransit != null) {
+            val d = kotlin.math.abs(transitMs - prevTransit)
+            // Ignore huge idle/wrap jumps so keepalive gaps don't inflate jitter.
+            if (d < 500.0) {
+                smoothedJitterMs += (d - smoothedJitterMs) / 16.0
+            }
+        }
+        lastTransitMs = transitMs
+
+        var bucket = buckets.firstOrNull { it.timestamp == timestamp && it.codec == codec }
+        if (bucket == null) {
+            bucket = FrameBucket(codec, timestamp, isKeyframe, now)
+            buckets.add(bucket)
+        }
+        bucket.isKeyframe = bucket.isKeyframe || isKeyframe
+        if (isFrameStart) bucket.firstSeq = seq
+        if (marker) bucket.endSeq = seq
+        bucket.packets.putIfAbsent(seq, payload)
+
+        // Emit newest complete keyframe immediately if older incomplete frames are lagging.
+        val kfIndex = buckets.indexOfLast { it.isKeyframe && it.isComplete() }
+        if (kfIndex >= 0) {
+            val kfBucket = buckets.removeAt(kfIndex)
+            val stale = buckets.filter {
+                val delta = (it.timestamp - kfBucket.timestamp) and 0xFFFF_FFFFL
+                delta == 0L || delta >= 0x8000_0000L
+            }
+            if (stale.isNotEmpty()) {
+                val lost = stale.sumOf { if (it.isComplete()) 0 else it.estimatedLostCount() }.toLong()
+                if (lost > 0) {
+                    packetsLost += lost
+                    windowLost += lost
                 }
-                damaged = true
-                waitingForKeyframe = true
-                fuBuffer.clear()
-                requestKeyframeThrottled()
+                buckets.removeAll(stale.toSet())
             }
-        }
-        lastSeq = seq
-
-        if (currentTimestamp != timestamp || currentCodec != codec) {
-            assembly.clear()
-            fuBuffer.clear()
-            currentCodec = codec
-            currentTimestamp = timestamp
-            currentKeyframe = isKeyframe
-            damaged = false
-            if (isKeyframe) {
-                waitingForKeyframe = false
-            }
-        } else {
-            currentKeyframe = currentKeyframe || isKeyframe
+            waitingForKeyframe = false
+            maybeEmitFeedback(now, force = false)
+            return assembleBucket(kfBucket)?.also { keyframesReceived++ }
         }
 
-        if (damaged || waitingForKeyframe) {
-            if (marker) {
-                assembly.clear()
-                fuBuffer.clear()
+        // Expire incomplete frames past the adaptive reorder window or queue cap.
+        val waitMs = targetReorderWaitMs()
+        val kfWaitMs = waitMs.coerceAtLeast(120L)
+        var expiredAny = false
+        var expiredLost = 0L
+        val iterator = buckets.iterator()
+        while (iterator.hasNext()) {
+            val b = iterator.next()
+            val limit = if (b.isKeyframe) kfWaitMs else waitMs
+            if (!b.isComplete() && now - b.firstSeenMs > limit) {
+                expiredLost += b.estimatedLostCount().toLong()
+                iterator.remove()
+                expiredAny = true
             }
-            return null
         }
-
-        val ok = when (codec) {
-            VideoCodec.VIDEO_CODEC_H264 -> appendH264(msg, payloadOffset, payloadLen)
-            VideoCodec.VIDEO_CODEC_HEVC -> appendHevc(msg, payloadOffset, payloadLen)
-            else -> false
+        while (buckets.size > MAX_REORDER_FRAMES) {
+            val dropped = buckets.removeAt(0)
+            if (!dropped.isComplete()) {
+                expiredLost += dropped.estimatedLostCount().toLong()
+                expiredAny = true
+            }
         }
-        if (!ok) {
-            damaged = true
+        if (expiredAny) {
+            packetsLost += expiredLost
+            windowLost += expiredLost
             waitingForKeyframe = true
-            assembly.clear()
-            fuBuffer.clear()
-            requestKeyframeThrottled()
-            return null
+            requestKeyframeThrottled(now)
+            maybeEmitFeedback(now, force = true)
+        } else {
+            maybeEmitFeedback(now, force = false)
         }
 
-        if (marker) {
-            val annexb = assembly.toByteArrayAndClear()
-            fuBuffer.clear()
-            currentTimestamp = -1L
-            if (annexb.isEmpty()) return null
-            if (currentKeyframe) keyframesReceived++
-            return ReassembledAccessUnit(
-                codec = codec,
-                isKeyframe = currentKeyframe,
-                timestamp = timestamp,
-                annexb = annexb,
-            )
+        if (waitingForKeyframe) return null
+
+        val readyIndex = buckets.indexOfFirst { it.isComplete() }
+        if (readyIndex >= 0) {
+            val ready = buckets.removeAt(readyIndex)
+            return assembleBucket(ready)
         }
         return null
     }
 
-    private fun appendH264(msg: ByteArray, offset: Int, len: Int): Boolean {
-        if (len < 1) return false
-        val first = msg[offset].toInt() and 0xFF
+    private fun assembleBucket(bucket: FrameBucket): ReassembledAccessUnit? {
+        val payloads = bucket.orderedPayloads() ?: return null
+        val assembly = ByteArrayBuilder()
+        val fuBuffer = ByteArrayBuilder()
+        for (payload in payloads) {
+            val ok = when (bucket.codec) {
+                VideoCodec.VIDEO_CODEC_H264 -> appendH264(assembly, fuBuffer, payload)
+                VideoCodec.VIDEO_CODEC_HEVC -> appendHevc(assembly, fuBuffer, payload)
+                else -> false
+            }
+            if (!ok) {
+                waitingForKeyframe = true
+                requestKeyframeThrottled(nowMs())
+                return null
+            }
+        }
+        val annexb = assembly.toByteArrayAndClear()
+        if (annexb.isEmpty()) return null
+        return ReassembledAccessUnit(
+            codec = bucket.codec,
+            isKeyframe = bucket.isKeyframe,
+            timestamp = bucket.timestamp,
+            annexb = annexb,
+        )
+    }
+
+    private fun appendH264(assembly: ByteArrayBuilder, fuBuffer: ByteArrayBuilder, payload: ByteArray): Boolean {
+        if (payload.isEmpty()) return false
+        val first = payload[0].toInt() and 0xFF
         val nalType = first and 0x1F
         return if (nalType == 28) {
-            // RFC 6184 FU-A
-            if (len < 2) return false
-            val fuHdr = msg[offset + 1].toInt() and 0xFF
+            if (payload.size < 2) return false
+            val fuHdr = payload[1].toInt() and 0xFF
             val start = (fuHdr and 0x80) != 0
             val end = (fuHdr and 0x40) != 0
             val origHdr = (first and 0xE0) or (fuHdr and 0x1F)
@@ -232,7 +378,7 @@ internal class RtpVideoDepacketizer(
             } else if (fuBuffer.isEmpty()) {
                 return false
             }
-            fuBuffer.appendRange(msg, offset + 2, len - 2)
+            fuBuffer.appendRange(payload, 2, payload.size - 2)
             if (end) {
                 assembly.appendStartCode()
                 assembly.appendBuilder(fuBuffer)
@@ -241,20 +387,19 @@ internal class RtpVideoDepacketizer(
             true
         } else {
             assembly.appendStartCode()
-            assembly.appendRange(msg, offset, len)
+            assembly.appendRange(payload, 0, payload.size)
             true
         }
     }
 
-    private fun appendHevc(msg: ByteArray, offset: Int, len: Int): Boolean {
-        if (len < 2) return false
-        val hdr0 = msg[offset].toInt() and 0xFF
-        val hdr1 = msg[offset + 1].toInt() and 0xFF
+    private fun appendHevc(assembly: ByteArrayBuilder, fuBuffer: ByteArrayBuilder, payload: ByteArray): Boolean {
+        if (payload.size < 2) return false
+        val hdr0 = payload[0].toInt() and 0xFF
+        val hdr1 = payload[1].toInt() and 0xFF
         val nalType = (hdr0 shr 1) and 0x3F
         return if (nalType == 49) {
-            // RFC 7798 Fragmentation Unit (FU)
-            if (len < 3) return false
-            val fuHdr = msg[offset + 2].toInt() and 0xFF
+            if (payload.size < 3) return false
+            val fuHdr = payload[2].toInt() and 0xFF
             val start = (fuHdr and 0x80) != 0
             val end = (fuHdr and 0x40) != 0
             val origType = fuHdr and 0x3F
@@ -265,7 +410,7 @@ internal class RtpVideoDepacketizer(
             } else if (fuBuffer.isEmpty()) {
                 return false
             }
-            fuBuffer.appendRange(msg, offset + 3, len - 3)
+            fuBuffer.appendRange(payload, 3, payload.size - 3)
             if (end) {
                 assembly.appendStartCode()
                 assembly.appendBuilder(fuBuffer)
@@ -274,17 +419,36 @@ internal class RtpVideoDepacketizer(
             true
         } else {
             assembly.appendStartCode()
-            assembly.appendRange(msg, offset, len)
+            assembly.appendRange(payload, 0, payload.size)
             true
         }
     }
 
-    private fun requestKeyframeThrottled() {
-        val now = nowMs()
+    private fun requestKeyframeThrottled(now: Long) {
         if (lastKeyframeRequestMs == 0L || now - lastKeyframeRequestMs >= keyframeRequestMinIntervalMs) {
             lastKeyframeRequestMs = now
             onKeyframeRequest()
         }
+    }
+
+    private fun maybeEmitFeedback(now: Long, force: Boolean) {
+        val elapsedMs = now - windowStartedMs
+        if (!force && elapsedMs < feedbackIntervalMs) return
+        if (elapsedMs <= 0L) return
+        val total = windowPackets + windowLost
+        val lossPermille = if (total > 0L) ((windowLost * 1000L) / total).toInt().coerceIn(0, 1000) else 0
+        val receivedBps = (windowBytes * 8_000L) / elapsedMs
+        onReceiverFeedback(
+            ReceiverFeedback(
+                receivedBps = receivedBps,
+                lossPermille = lossPermille,
+                jitterMs = smoothedJitterMs.toInt().coerceAtLeast(0),
+            )
+        )
+        windowStartedMs = now
+        windowBytes = 0L
+        windowPackets = 0L
+        windowLost = 0L
     }
 
     private class ByteArrayBuilder(initialCapacity: Int = 64 * 1024) {
@@ -292,10 +456,7 @@ internal class RtpVideoDepacketizer(
         private var size = 0
 
         fun isEmpty(): Boolean = size == 0
-
-        fun clear() {
-            size = 0
-        }
+        fun clear() { size = 0 }
 
         fun ensure(extra: Int) {
             val required = size + extra
@@ -305,30 +466,18 @@ internal class RtpVideoDepacketizer(
             buf = buf.copyOf(next)
         }
 
-        fun appendByte(b: Int) {
-            ensure(1)
-            buf[size++] = b.toByte()
-        }
-
+        fun appendByte(b: Int) { ensure(1); buf[size++] = b.toByte() }
         fun appendStartCode() {
             ensure(4)
-            buf[size++] = 0
-            buf[size++] = 0
-            buf[size++] = 0
-            buf[size++] = 1
+            buf[size++] = 0; buf[size++] = 0; buf[size++] = 0; buf[size++] = 1
         }
-
         fun appendRange(src: ByteArray, offset: Int, len: Int) {
             if (len <= 0) return
             ensure(len)
             System.arraycopy(src, offset, buf, size, len)
             size += len
         }
-
-        fun appendBuilder(other: ByteArrayBuilder) {
-            appendRange(other.buf, 0, other.size)
-        }
-
+        fun appendBuilder(other: ByteArrayBuilder) { appendRange(other.buf, 0, other.size) }
         fun toByteArrayAndClear(): ByteArray {
             val out = buf.copyOf(size)
             size = 0

@@ -182,6 +182,8 @@ pub struct DxgiDuplicator {
     pub width: u32,
     pub height: u32,
     cached_bgra: Option<ID3D11Texture2D>,
+    cursor: crate::cap::cursor::D3D11CursorCompositor,
+    cursor_shape_buf: Vec<u8>,
     _dpi_guard: DpiAwarenessGuard,
 }
 
@@ -222,6 +224,7 @@ impl DxgiDuplicator {
 
         let duplication = unsafe { output1.DuplicateOutput(&gpu.device) }
             .map_err(|e| format!("IDXGIOutput1::DuplicateOutput failed: {e}"))?;
+        let cursor = crate::cap::cursor::D3D11CursorCompositor::new(gpu.clone())?;
 
         Ok(Self {
             gpu,
@@ -229,12 +232,18 @@ impl DxgiDuplicator {
             width,
             height,
             cached_bgra: None,
+            cursor,
+            cursor_shape_buf: Vec::new(),
             _dpi_guard: dpi_guard,
         })
     }
 
-    pub fn last_frame(&self) -> Option<ID3D11Texture2D> {
-        self.cached_bgra.clone()
+    pub fn last_frame(&mut self) -> Option<ID3D11Texture2D> {
+        let desktop = self.cached_bgra.clone()?;
+        self.cursor
+            .composite(&desktop, self.width, self.height)
+            .ok()
+            .or(Some(desktop))
     }
 
     pub fn acquire_next_frame(&mut self, timeout_ms: u32) -> Result<DxgiCaptureOutcome, DxgiCaptureError> {
@@ -271,7 +280,57 @@ impl DxgiDuplicator {
         }
         let _release = FrameRelease(&self.duplication);
 
-        if frame_info.LastPresentTime == 0 && frame_info.TotalMetadataBufferSize == 0 {
+        // Update hardware mouse pointer state whenever DXGI reports a mouse update.
+        let mut cursor_updated = false;
+        if frame_info.LastMouseUpdateTime != 0 {
+            let visible = frame_info.PointerPosition.Visible.as_bool();
+            let pos = frame_info.PointerPosition.Position;
+            self.cursor.update_position(visible, pos.x, pos.y);
+            if frame_info.PointerShapeBufferSize > 0 {
+                let needed = frame_info.PointerShapeBufferSize as usize;
+                if self.cursor_shape_buf.len() < needed {
+                    self.cursor_shape_buf.resize(needed, 0);
+                }
+                let mut required = 0u32;
+                let mut shape_info =
+                    windows::Win32::Graphics::Dxgi::DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
+                let shape_res = unsafe {
+                    self.duplication.GetFramePointerShape(
+                        frame_info.PointerShapeBufferSize,
+                        self.cursor_shape_buf.as_mut_ptr() as *mut _,
+                        &mut required,
+                        &mut shape_info,
+                    )
+                };
+                if shape_res.is_ok() {
+                    if let Ok(decoded) = crate::cap::cursor::decode_cursor_shape(
+                        &shape_info,
+                        &self.cursor_shape_buf[..required as usize],
+                    ) {
+                        let _ = self.cursor.update_shape(decoded);
+                    }
+                }
+            }
+            cursor_updated = self.cursor.cursor_changed_since_last_composite();
+        }
+
+        let desktop_updated =
+            frame_info.LastPresentTime != 0 || frame_info.TotalMetadataBufferSize != 0;
+
+        if !desktop_updated {
+            if cursor_updated {
+                if let Some(cached) = self.cached_bgra.clone() {
+                    let composited = self
+                        .cursor
+                        .composite(&cached, self.width, self.height)
+                        .map_err(DxgiCaptureError::Failed)?;
+                    return Ok(DxgiCaptureOutcome::Frame {
+                        texture: composited,
+                        width: self.width,
+                        height: self.height,
+                    });
+                }
+            }
             return Ok(DxgiCaptureOutcome::Unchanged);
         }
 
@@ -325,15 +384,20 @@ impl DxgiDuplicator {
             self.height = height;
         }
 
-        let cached = self.cached_bgra.as_ref().unwrap();
+        let cached = self.cached_bgra.as_ref().unwrap().clone();
         let dst_res: ID3D11Resource = cached.cast().unwrap();
         let src_res: ID3D11Resource = src_texture.cast().unwrap();
         unsafe {
             self.gpu.context.CopyResource(&dst_res, &src_res);
         }
 
+        let output_texture = self
+            .cursor
+            .composite(&cached, width, height)
+            .map_err(DxgiCaptureError::Failed)?;
+
         Ok(DxgiCaptureOutcome::Frame {
-            texture: cached.clone(),
+            texture: output_texture,
             width,
             height,
         })

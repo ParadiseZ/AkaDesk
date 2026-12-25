@@ -107,11 +107,17 @@ class AndroidWebRtcSession(
     private val remoteFrameSize = AtomicLong(0L)
 
     private val videoDepacketizer = RtpVideoDepacketizer(
-        onKeyframeRequest = { sendKeyframeRequest() },
+        onKeyframeRequest = { sendKeyframeRequest("rtp_depacketizer") },
+        onReceiverFeedback = { feedback -> sendReceiverFeedback(feedback) },
     )
     private val hardwareDecoder = HardwareVideoDecoder(
         onFirstFrame = { width, height ->
             if (!closed && remoteFirstFrameReported.compareAndSet(false, true)) {
+                val stats = nativeVideoStats()
+                android.util.Log.i(
+                    "AkaDeskVideo",
+                    "FIRST_FRAME session=$sessionId codec=${stats.activeCodec} decoder=${stats.decoderName} size=${width}x$height",
+                )
                 callbacks.onRemoteVideoFirstFrame(sessionId, width, height)
                 callbacks.onStateChanged(sessionId, "已收到远端硬解首帧 ${width}x${height}")
             }
@@ -134,7 +140,7 @@ class AndroidWebRtcSession(
             }
             scheduleRemoteVideoStallCheck()
         },
-        onRequestKeyframe = { sendKeyframeRequest() },
+        onRequestKeyframe = { sendKeyframeRequest("decoder") },
         onError = { message ->
             if (!closed) {
                 callbacks.onStateChanged(sessionId, message)
@@ -157,7 +163,7 @@ class AndroidWebRtcSession(
                 sessionId,
                 "远端视频流疑似停滞，最近 $stalledForMs ms 未收到新帧",
             )
-            sendKeyframeRequest()
+            sendKeyframeRequest("stall_check")
         }
     }
     private val remoteCandidateRetry = Runnable {
@@ -390,7 +396,7 @@ class AndroidWebRtcSession(
                     DataChannel.State.OPEN -> {
                         callbacks.onRemoteVideoTrack(sessionId)
                         callbacks.onStateChanged(sessionId, "视频通道已连接，请求硬解关键帧")
-                        sendKeyframeRequest()
+                        sendKeyframeRequest("dc_open")
                     }
                     DataChannel.State.CLOSED -> {
                         videoDepacketizer.reset()
@@ -407,14 +413,29 @@ class AndroidWebRtcSession(
         })
         if (channel.state() == DataChannel.State.OPEN) {
             callbacks.onRemoteVideoTrack(sessionId)
-            sendKeyframeRequest()
+            sendKeyframeRequest("dc_attached_open")
         }
     }
 
-    private fun sendKeyframeRequest() {
+    private val lastKeyframeSentMs = AtomicLong(0L)
+
+    private fun sendKeyframeRequest(reason: String = "unspecified") {
         val channel = videoChannel ?: return
         if (closed || channel.state() != DataChannel.State.OPEN) return
+        val now = SystemClock.elapsedRealtime()
+        val prev = lastKeyframeSentMs.get()
+        if (prev != 0L && now - prev < 250L) return
+        if (!lastKeyframeSentMs.compareAndSet(prev, now)) return
         val bytes = RtpVideoDepacketizer.encodeKeyframeRequest()
+        runCatching {
+            channel.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), true))
+        }
+    }
+
+    private fun sendReceiverFeedback(feedback: ReceiverFeedback) {
+        val channel = videoChannel ?: return
+        if (closed || channel.state() != DataChannel.State.OPEN) return
+        val bytes = feedback.encode()
         runCatching {
             channel.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), true))
         }

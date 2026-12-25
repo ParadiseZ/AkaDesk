@@ -1,4 +1,6 @@
 #[cfg(windows)]
+pub mod cursor;
+#[cfg(windows)]
 pub mod dxgi;
 
 #[derive(Debug, Default)]

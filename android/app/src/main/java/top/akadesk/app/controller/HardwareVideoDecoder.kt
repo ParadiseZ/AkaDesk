@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
+import android.util.Log
 import android.view.Surface
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicInteger
@@ -24,6 +25,11 @@ internal data class NativeVideoStats(
     val packetsReceived: Long = 0L,
     val packetsLost: Long = 0L,
     val bytesReceived: Long = 0L,
+    val keyframesReceived: Long = 0L,
+    val jitterMs: Double = 0.0,
+    val surfaceValid: Boolean = false,
+    val decodeAttempts: Long = 0L,
+    val missingPsDrops: Long = 0L,
 )
 
 /**
@@ -78,11 +84,19 @@ internal class HardwareVideoDecoder(
 
         private fun findHardwareDecoderNameUncached(mime: String): String? {
             val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
-            return list.codecInfos.firstOrNull { info ->
+            val candidates = list.codecInfos.filter { info ->
                 !info.isEncoder &&
+                    !info.name.contains(".secure", ignoreCase = true) &&
                     info.supportedTypes.any { it.equals(mime, ignoreCase = true) } &&
                     isHardwareCodec(info)
-            }?.name
+            }
+            // Prefer vendor low-latency hardware decoders (e.g. c2.mtk.hevc.decoder.lowlatency).
+            val chosen = candidates.firstOrNull {
+                it.name.contains("lowlatency", ignoreCase = true) ||
+                    it.name.contains("low-latency", ignoreCase = true)
+            } ?: candidates.firstOrNull()
+            Log.i("AkaDeskVideo", "HW decoder probe mime=$mime candidates=${candidates.map { it.name }} chosen=${chosen?.name}")
+            return chosen?.name
         }
 
         private fun isHardwareCodec(info: MediaCodecInfo): Boolean {
@@ -107,9 +121,13 @@ internal class HardwareVideoDecoder(
 
     private var surface: Surface? = null
     private var codec: MediaCodec? = null
+    @Volatile
     private var activeCodecType: VideoCodec = VideoCodec.VIDEO_CODEC_UNSPECIFIED
+    @Volatile
     private var activeDecoderName: String = "—"
+    @Volatile
     private var currentWidth = 960
+    @Volatile
     private var currentHeight = 540
     private var firstFrameReported = false
     private var lastReportedWidth = 0
@@ -123,6 +141,22 @@ internal class HardwareVideoDecoder(
     private val framesDecoded = AtomicLong(0L)
     private val lastDecodeTimeUs = AtomicLong(-1L)
     private val pendingQueueCount = AtomicInteger(0)
+    private val decodeAttempts = AtomicLong(0L)
+    private val missingPsDrops = AtomicLong(0L)
+    private var framesSubmitted = 0L
+    private val drainPendingRunnable = Runnable {
+        if (released) return@Runnable
+        val active = codec ?: return@Runnable
+        runCatching { drainOutputBuffers(active, waitUs = 2_000L) }
+        if (!released && framesSubmitted > framesDecoded.get()) {
+            schedulePendingDrain()
+        }
+    }
+
+    private fun schedulePendingDrain() {
+        handler.removeCallbacks(drainPendingRunnable)
+        handler.postDelayed(drainPendingRunnable, 8L)
+    }
 
     fun snapshotStats(counters: RtpReceiverCounters): NativeVideoStats {
         val decodeUs = lastDecodeTimeUs.get()
@@ -136,6 +170,11 @@ internal class HardwareVideoDecoder(
             packetsReceived = counters.packetsReceived,
             packetsLost = counters.packetsLost,
             bytesReceived = counters.bytesReceived,
+            keyframesReceived = counters.keyframesReceived,
+            jitterMs = counters.jitterMs,
+            surfaceValid = surface?.isValid == true,
+            decodeAttempts = decodeAttempts.get(),
+            missingPsDrops = missingPsDrops.get(),
         )
     }
 
@@ -194,6 +233,7 @@ internal class HardwareVideoDecoder(
     }
 
     private fun decodeAccessUnitOnThread(unit: ReassembledAccessUnit) {
+        decodeAttempts.incrementAndGet()
         val targetSurface = surface?.takeIf { it.isValid } ?: return
 
         if (activeCodecType != VideoCodec.VIDEO_CODEC_UNSPECIFIED && activeCodecType != unit.codec) {
@@ -208,6 +248,7 @@ internal class HardwareVideoDecoder(
 
         if (codec == null) {
             if (!unit.isKeyframe || !hasRequiredParameterSets(unit.codec)) {
+                if (unit.isKeyframe) missingPsDrops.incrementAndGet()
                 waitingForKeyframe = true
                 onRequestKeyframe()
                 return
@@ -234,27 +275,34 @@ internal class HardwareVideoDecoder(
             if (inputIndex >= 0) {
                 val inputBuffer: ByteBuffer = active.getInputBuffer(inputIndex) ?: return
                 inputBuffer.clear()
-                if (unit.annexb.size > inputBuffer.capacity()) {
-                    onError("Video access unit exceeds MediaCodec input capacity (${unit.annexb.size})")
+                val payloadBytes = stripAudNalus(unit.codec, unit.annexb)
+                if (payloadBytes.size > inputBuffer.capacity()) {
+                    onError("Video access unit exceeds MediaCodec input capacity (${payloadBytes.size})")
                     releaseCodecLocked()
                     waitingForKeyframe = true
                     onRequestKeyframe()
                     return
                 }
-                inputBuffer.put(unit.annexb)
+                inputBuffer.put(payloadBytes)
                 val flags = if (unit.isKeyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                active.queueInputBuffer(inputIndex, 0, unit.annexb.size, submitStartUs, flags)
+                active.queueInputBuffer(inputIndex, 0, payloadBytes.size, submitStartUs, flags)
+                framesSubmitted++
             } else {
                 waitingForKeyframe = true
                 onRequestKeyframe()
             }
 
-            drainOutputBuffers(active)
+            drainOutputBuffers(active, waitUs = if (!firstFrameReported) 15_000L else 2_000L)
+            if (framesSubmitted > framesDecoded.get()) {
+                schedulePendingDrain()
+            }
         } catch (err: IllegalStateException) {
+            Log.w("AkaDeskVideo", "MediaCodec IllegalStateException, resetting: ${err.message}")
             releaseCodecLocked()
             waitingForKeyframe = true
             onRequestKeyframe()
         } catch (err: Throwable) {
+            Log.e("AkaDeskVideo", "MediaCodec decode error: ${err.message}", err)
             releaseCodecLocked()
             waitingForKeyframe = true
             onError("MediaCodec decode error: ${err.message ?: err::class.java.simpleName}")
@@ -301,6 +349,7 @@ internal class HardwareVideoDecoder(
             codec = created
             activeCodecType = targetCodec
             activeDecoderName = hwName
+            Log.i("AkaDeskVideo", "Opened hardware decoder $hwName codec=$targetCodec")
             true
         } catch (err: Throwable) {
             onError("Failed to open hardware decoder $hwName: ${err.message ?: err::class.java.simpleName}")
@@ -309,9 +358,12 @@ internal class HardwareVideoDecoder(
         }
     }
 
-    private fun drainOutputBuffers(active: MediaCodec) {
+    private fun drainOutputBuffers(active: MediaCodec, waitUs: Long = 0L) {
+        var firstPoll = true
         while (true) {
-            val outputIndex = active.dequeueOutputBuffer(bufferInfo, 0L)
+            val timeout = if (firstPoll) waitUs else 0L
+            firstPoll = false
+            val outputIndex = active.dequeueOutputBuffer(bufferInfo, timeout)
             when {
                 outputIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> return
                 outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
@@ -356,9 +408,26 @@ internal class HardwareVideoDecoder(
                     33 -> cachedSps = nal
                     34 -> cachedPps = nal
                 }
-                else -> Unit
+                VideoCodec.VIDEO_CODEC_UNSPECIFIED,
+                VideoCodec.VIDEO_CODEC_VP8,
+                VideoCodec.VIDEO_CODEC_VP9,
+                VideoCodec.VIDEO_CODEC_AV1,
+                VideoCodec.UNRECOGNIZED -> Unit
             }
         }
+    }
+
+    private fun stripAudNalus(targetCodec: VideoCodec, annexb: ByteArray): ByteArray {
+        val nalus = RtpVideoDepacketizer.splitAnnexBNalus(annexb)
+        val filtered = nalus.filter { nal ->
+            if (nal.isEmpty()) return@filter false
+            when (targetCodec) {
+                VideoCodec.VIDEO_CODEC_HEVC -> ((nal[0].toInt() shr 1) and 0x3F) != 35
+                VideoCodec.VIDEO_CODEC_H264 -> (nal[0].toInt() and 0x1F) != 9
+                else -> true
+            }
+        }
+        return if (filtered.size == nalus.size) annexb else concatAnnexB(*filtered.toTypedArray())
     }
 
     private fun hasRequiredParameterSets(targetCodec: VideoCodec): Boolean = when (targetCodec) {
@@ -383,7 +452,10 @@ internal class HardwareVideoDecoder(
     }
 
     private fun releaseCodecLocked() {
+        handler.removeCallbacks(drainPendingRunnable)
+        framesSubmitted = 0L
         val existing = codec ?: return
+        Log.i("AkaDeskVideo", "Releasing hardware decoder $activeDecoderName ($activeCodecType)")
         codec = null
         activeCodecType = VideoCodec.VIDEO_CODEC_UNSPECIFIED
         activeDecoderName = "—"

@@ -10,7 +10,8 @@ use windows::Win32::Media::MediaFoundation::{
     METransformHaveOutput, METransformNeedInput, MFCreateDXGISurfaceBuffer, MFCreateMediaType,
     MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFStartup, MFTEnumEx,
     MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
-    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQualityVsSpeed,
+    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonMaxBitRate,
+    CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonQualityVsSpeed,
     CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
     CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
     MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS, MFSampleExtension_CleanPoint, MFSTARTUP_NOSOCKET,
@@ -367,6 +368,26 @@ impl MfHardwareEncoder {
         self.force_keyframe_next = true;
     }
 
+    /// Dynamically adjust average encoder bitrate in place (used by Route A BWE).
+    pub fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) -> bool {
+        let clamped = bitrate_kbps.clamp(300, 50_000);
+        if clamped == self.request.bitrate_kbps {
+            return true;
+        }
+        let Some(api) = &self.codec_api else {
+            return false;
+        };
+        let bps = clamped.saturating_mul(1_000);
+        let value = VARIANT::from(bps);
+        let ok = unsafe { api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &value) }.is_ok();
+        let max_bps = VARIANT::from(bps.saturating_mul(3) / 2);
+        let _ = unsafe { api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &max_bps) };
+        if ok {
+            self.request.bitrate_kbps = clamped;
+        }
+        ok
+    }
+
     pub fn encode_nv12_texture(
         &mut self,
         texture: &ID3D11Texture2D,
@@ -715,8 +736,16 @@ fn configure_low_latency(api: &ICodecAPI, request: &HardwareEncoderRequest) {
             let _ = api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &ldvbr);
         }
 
-        let bitrate = VARIANT::from(request.bitrate_kbps.saturating_mul(1_000));
+        let bps = request.bitrate_kbps.saturating_mul(1_000);
+        let bitrate = VARIANT::from(bps);
         let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &bitrate);
+
+        // Constrain VBV spikes so IDR keyframes don't burst 200+ KB on low-bitrate Wi-Fi links.
+        let max_bitrate = VARIANT::from(bps.saturating_mul(3) / 2);
+        let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &max_bitrate);
+
+        let vbv_buf = VARIANT::from((bps / 2).max(64_000));
+        let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &vbv_buf);
 
         let b_frames = VARIANT::from(0u32);
         let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &b_frames);
@@ -939,13 +968,32 @@ mod tests {
             )
             .unwrap();
             let mut keyframe = None;
-            for i in 0..8 {
+            let mut keyframes = 0usize;
+            let mut total_frames = 0usize;
+            for i in 0..15 {
                 if let Some(pkt) = encoder
                     .encode_nv12_texture(&nv12, i * 333_333, i == 0)
                     .unwrap()
                 {
-                    keyframe = Some(pkt);
-                    break;
+                    let nals: Vec<u8> = split_annexb_nalus(&pkt.bytes)
+                        .into_iter()
+                        .filter_map(|n| n.first().copied())
+                        .map(|h| match codec {
+                            VideoCodec::Hevc => (h >> 1) & 0x3F,
+                            _ => h & 0x1F,
+                        })
+                        .collect();
+                    eprintln!(
+                        "  [{codec:?}] frame#{total_frames} (in={i}): key={} len={} nals={nals:?}",
+                        pkt.is_keyframe, pkt.packet_len
+                    );
+                    if pkt.is_keyframe {
+                        keyframes += 1;
+                    }
+                    total_frames += 1;
+                    if keyframe.is_none() {
+                        keyframe = Some(pkt);
+                    }
                 }
             }
             let pkt = keyframe.expect("expected encoded keyframe from hardware MFT");
@@ -955,6 +1003,10 @@ mod tests {
                 "{codec:?} keyframe should contain parameter sets"
             );
             assert!(pkt.packet_len > 0);
+            assert!(
+                total_frames >= 5 && keyframes < total_frames,
+                "{codec:?} expected non-keyframe P-frames after IDR, got {keyframes}/{total_frames} keyframes"
+            );
         }
     }
 }
