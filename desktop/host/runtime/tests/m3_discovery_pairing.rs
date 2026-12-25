@@ -145,12 +145,15 @@ fn discovery_publish_pairing_and_reauth_work_together() {
                 target_display_id: String::new(),
                 enable_input: false,
                 video: Some(VideoPreference {
-                    codec: VideoCodec::H264 as i32,
+                    codec: VideoCodec::Unspecified as i32,
                     width: 1280,
                     height: 720,
                     fps: 30,
                     bitrate_kbps: 4_000,
-                    allow_same_codec_software_fallback: true,
+                    supported_hardware_decode_codecs: vec![
+                        VideoCodec::Hevc as i32,
+                        VideoCodec::H264 as i32,
+                    ],
                 }),
                 audio: None,
             }),
@@ -169,11 +172,21 @@ fn discovery_publish_pairing_and_reauth_work_together() {
         let snapshot = changed.snapshot.expect("missing session snapshot");
         assert_eq!(snapshot.session_id, accepted.session_id);
         let video = snapshot.video.expect("missing video spec");
-        assert_eq!(video.codec, VideoCodec::H264 as i32);
+        assert!(
+            video.codec == VideoCodec::Hevc as i32 || video.codec == VideoCodec::H264 as i32,
+            "expected hardware HEVC or H264 codec, got {}",
+            video.codec
+        );
+        assert_eq!(
+            video.host_encoder,
+            host_runtime::generated::v1::CodecImplementation::Hardware as i32
+        );
         assert_eq!(video.width, 1280);
         assert_eq!(video.height, 720);
         let offer: host_runtime::generated::v1::WebRtcOffer =
             recv_typed(&mut reconnect_socket, "WebRtcOffer");
+        assert!(!offer.sdp.contains("m=video "));
+        assert!(offer.sdp.contains("m=application "));
         let candidate: host_runtime::generated::v1::IceCandidate =
             recv_typed(&mut reconnect_socket, "IceCandidate");
         let mid = offer

@@ -114,11 +114,17 @@ impl ToolSession {
         let text = |key: &str| args[key].as_str().ok_or_else(|| format!("Missing {key}"));
         if op == "status" {
             let active = registry.active.as_ref().unwrap();
+            let codec = active
+                .video
+                .as_ref()
+                .and_then(|v| crate::generated::v1::VideoCodec::try_from(v.codec).ok())
+                .map(crate::video::codec_label)
+                .unwrap_or_else(|| "UNKNOWN".to_string());
             let video = active.video.as_ref().map(
-                |v| json!({"width":v.width,"height":v.height,"fps":v.fps,"bitrate":v.bitrate_kbps}),
+                |v| json!({"width":v.width,"height":v.height,"fps":v.fps,"bitrate":v.bitrate_kbps,"codec":codec}),
             );
             return Ok(
-                json!({"root":self.root.to_string_lossy(),"clipboard":self.clipboard_enabled,"lockAfter":self.lock_after,"canControl":self.can_control,"video":video,"captureMethod":"GDI / BitBlt","idleFps":1,"videoPending":active.requested_video.is_some(),"videoError":active.video_change_error}),
+                json!({"root":self.root.to_string_lossy(),"clipboard":self.clipboard_enabled,"lockAfter":self.lock_after,"canControl":self.can_control,"video":video,"captureMethod":format!("DXGI / D3D11 / MF ({codec})"),"idleFps":1,"videoPending":active.requested_video.is_some(),"videoError":active.video_change_error}),
             );
         }
         if !self.can_control {

@@ -44,12 +44,42 @@ pub struct CaptureSessionHandle {
     pub started_at_ms: TimestampMs,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VideoPixelFormat {
+    #[default]
+    Bgra8,
+    Nv12,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuTextureBackend {
+    D3D11Texture2D,
+    DmaBuf,
+    CvPixelBuffer,
+}
+
+#[derive(Debug, Clone)]
+pub enum VideoFramePayload {
+    GpuTexture {
+        backend: GpuTextureBackend,
+        /// Platform-owned borrowed texture handle valid only within the capture frame scope.
+        handle: usize,
+        subresource: u32,
+        format: VideoPixelFormat,
+    },
+    SystemMemory {
+        stride: usize,
+        format: VideoPixelFormat,
+        bytes: Vec<u8>,
+    },
+}
+
+#[derive(Debug, Clone)]
 pub struct RawVideoFrame {
     pub width: u32,
     pub height: u32,
     pub timestamp_ms: TimestampMs,
-    pub bytes: Vec<u8>,
+    pub payload: VideoFramePayload,
 }
 
 pub trait CaptureQueryPort {

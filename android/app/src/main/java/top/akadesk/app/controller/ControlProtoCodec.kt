@@ -114,13 +114,14 @@ object ControlProtoCodec {
         controlledDeviceId: String,
         requestedCodec: VideoCodec?,
         enableInput: Boolean = true,
+        supportedHardwareDecodeCodecs: List<VideoCodec> = listOf(VideoCodec.VIDEO_CODEC_HEVC, VideoCodec.VIDEO_CODEC_H264),
     ): ControlEnvelope {
         val videoPreference = VideoPreference.newBuilder()
             .setWidth(960)
             .setHeight(540)
             .setFps(30)
             .setBitrateKbps(2500)
-            .setAllowSameCodecSoftwareFallback(true)
+            .addAllSupportedHardwareDecodeCodecs(supportedHardwareDecodeCodecs)
         requestedCodec?.let(videoPreference::setCodec)
         val payload = StartSessionRequest.newBuilder()
             .setIntent(

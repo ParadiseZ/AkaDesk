@@ -80,6 +80,7 @@ internal class HostControlSession(
     private var snapshotLoaded = false
     private var startRequested = false
     private var pendingStartCodec: VideoCodec? = null
+    private var pendingHardwareDecodeCodecs: List<VideoCodec> = listOf(VideoCodec.VIDEO_CODEC_HEVC, VideoCodec.VIDEO_CODEC_H264)
     private val lastHeartbeatPongAtMs = AtomicLong(0L)
     private val heartbeatRunnable = object : Runnable {
         override fun run() {
@@ -169,14 +170,25 @@ internal class HostControlSession(
         terminate()
     }
 
-    fun requestRemoteSession(requestedCodec: VideoCodec?) {
+    fun requestRemoteSession(
+        requestedCodec: VideoCodec?,
+        supportedHardwareDecodeCodecs: List<VideoCodec> = listOf(VideoCodec.VIDEO_CODEC_HEVC, VideoCodec.VIDEO_CODEC_H264),
+    ) {
         val request = synchronized(lifecycleLock) {
             if (closed) return
             if (!snapshotLoaded) {
                 startRequested = true
                 pendingStartCodec = requestedCodec
+                pendingHardwareDecodeCodecs = supportedHardwareDecodeCodecs
                 null
-            } else ControlProtoCodec.buildStartSessionRequest(nextRequestId(), controllerDeviceId, host.deviceId, requestedCodec, supportsInput)
+            } else ControlProtoCodec.buildStartSessionRequest(
+                nextRequestId(),
+                controllerDeviceId,
+                host.deviceId,
+                requestedCodec,
+                supportsInput,
+                supportedHardwareDecodeCodecs,
+            )
         }
         request?.let(::send)
     }
@@ -236,7 +248,14 @@ internal class HostControlSession(
                         snapshotLoaded = true
                         if (startRequested && !closed) {
                             startRequested = false
-                            ControlProtoCodec.buildStartSessionRequest(nextRequestId(), controllerDeviceId, host.deviceId, pendingStartCodec, supportsInput)
+                            ControlProtoCodec.buildStartSessionRequest(
+                                nextRequestId(),
+                                controllerDeviceId,
+                                host.deviceId,
+                                pendingStartCodec,
+                                supportsInput,
+                                pendingHardwareDecodeCodecs,
+                            )
                         } else null
                     }
                     pending?.let(::send)

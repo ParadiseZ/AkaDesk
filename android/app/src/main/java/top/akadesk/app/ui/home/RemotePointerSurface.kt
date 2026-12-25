@@ -26,7 +26,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.*
 import androidx.compose.ui.viewinterop.AndroidView
-import org.webrtc.SurfaceViewRenderer
+import android.view.SurfaceView
 import top.akadesk.app.controller.*
 import kotlin.math.*
 
@@ -69,7 +69,7 @@ internal fun RemoteVideoSurface(c:ControllerCoordinator,s:ActiveRemoteSession,en
         }
         key(s.sessionId ?: s.host.deviceId) {
             AndroidView(modifier=Modifier.width(width).height(height).graphicsLayer {scaleX=zoom;scaleY=zoom;translationX=pan.x;translationY=pan.y},
-                factory={context->SurfaceViewRenderer(context).also(c::bindActiveVideoRenderer)},update=c::bindActiveVideoRenderer,onReset=null,onRelease=c::releaseActiveVideoRenderer)
+                factory={context->SurfaceView(context).also(c::bindActiveVideoRenderer)},update=c::bindActiveVideoRenderer,onReset=null,onRelease=c::releaseActiveVideoRenderer)
         }
         Box(Modifier.fillMaxSize().onSizeChanged {size=it}.testTag("remote-pointer")
             .pointerInput(enabled,widthPx,heightPx,zoom,pan) {

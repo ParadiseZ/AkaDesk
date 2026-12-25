@@ -100,6 +100,7 @@ fn desktop_stop_clears_media_and_refreshes_code_only_once() {
         .unwrap()
         .push_packet(EncodedVideoPacket {
             session_id: session.session_id,
+            codec: host_runtime::generated::v1::VideoCodec::Hevc,
             bytes: vec![1],
             packet_len: 1,
             is_keyframe: true,

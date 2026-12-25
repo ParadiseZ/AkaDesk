@@ -199,7 +199,7 @@ pub fn spawn_audio_stream(
                 &serde_json::to_vec(&journal).map_err(|e| e.to_string())?,
             )
             .map_err(|e| e.to_string())?;
-            let mut encoder = host_windows::ffmpeg::StreamingOpusEncoder::new(spec.bitrate_kbps)?;
+            let mut encoder = host_windows::audio::StreamingOpusEncoder::new(spec.bitrate_kbps)?;
             runtime
                 .block_on(backend.prepare_audio_capture(AudioPrepareRequest {
                     device_id: None,

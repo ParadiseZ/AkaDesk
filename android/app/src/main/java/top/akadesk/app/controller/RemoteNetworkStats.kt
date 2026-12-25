@@ -26,7 +26,7 @@ class RemoteStatsSampler {
     private var previousBuffered = 0.0
     private var previousEmitted = 0.0
     private var previousCounterSource:String? = null
-    fun sample(report: org.webrtc.RTCStatsReport): RemoteNetworkStats {
+    internal fun sample(report: org.webrtc.RTCStatsReport, nativeVideo: NativeVideoStats? = null): RemoteNetworkStats {
         val all = report.statsMap
         val video = all.values.firstOrNull { it.type == "inbound-rtp" && (it.members["kind"] == "video" || it.members["mediaType"] == "video") }
         fun number(map: Map<String, Any>?, key: String): Double? = (map?.get(key) as? Number)?.toDouble()
@@ -35,9 +35,12 @@ class RemoteStatsSampler {
         val local = pair?.members?.get("localCandidateId")?.let { all[it.toString()] }
         val remote = pair?.members?.get("remoteCandidateId")?.let { all[it.toString()] }
         val codec = video?.members?.get("codecId")?.let { all[it.toString()] }
-        val counterSource=if(number(pair?.members,"bytesReceived")!=null) pair!!.id else "media"
-        val bytes = number(pair?.members,"bytesReceived") ?: all.values.filter {it.type=="inbound-rtp"}.sumOf {number(it.members,"bytesReceived") ?: 0.0}
-        val frames = number(video?.members,"framesDecoded") ?: 0.0
+        val useNative = nativeVideo != null
+        val counterSource=if(useNative) "native-video" else if(number(pair?.members,"bytesReceived")!=null) pair!!.id else "media"
+        val bytes = nativeVideo?.bytesReceived?.toDouble()
+            ?: number(pair?.members,"bytesReceived")
+            ?: all.values.filter {it.type=="inbound-rtp"}.sumOf {number(it.members,"bytesReceived") ?: 0.0}
+        val frames = nativeVideo?.framesDecoded?.toDouble() ?: number(video?.members,"framesDecoded") ?: 0.0
         val decoded = number(video?.members,"totalDecodeTime") ?: 0.0
         val processing = number(video?.members,"totalProcessingDelay")
         val targetDelay=number(video?.members,"receiverTargetDelayMs")
@@ -46,27 +49,34 @@ class RemoteStatsSampler {
         val now = report.timestampUs
         val seconds = (now - previousTime) / 1_000_000.0
         val deltaFrames = frames - previousFrames
-        val decodeMs=if(video!=null && previousTime>0 && deltaFrames>0 && decoded>=previousDecode) (decoded-previousDecode)*1000/deltaFrames else null
+        val decodeMs = nativeVideo?.lastDecodeMs
+            ?: if(video!=null && previousTime>0 && deltaFrames>0 && decoded>=previousDecode) (decoded-previousDecode)*1000/deltaFrames else null
         val bufferMs=if(buffered!=null && emitted!=null && previousTime>0 && emitted>previousEmitted && buffered>=previousBuffered) (buffered-previousBuffered)*1000/(emitted-previousEmitted) else null
-        val received = number(video?.members,"packetsReceived") ?: 0.0
-        val lost = (number(video?.members,"packetsLost") ?: 0.0).coerceAtLeast(0.0)
+        val received = nativeVideo?.packetsReceived?.toDouble() ?: number(video?.members,"packetsReceived") ?: 0.0
+        val lost = (nativeVideo?.packetsLost?.toDouble() ?: number(video?.members,"packetsLost") ?: 0.0).coerceAtLeast(0.0)
+        val hasVideoSource = useNative || video != null
+        val codecLabel = when (nativeVideo?.activeCodec) {
+            akadesk.v1.VideoCodec.VIDEO_CODEC_HEVC -> "video/HEVC"
+            akadesk.v1.VideoCodec.VIDEO_CODEC_H264 -> "video/H264"
+            else -> (codec?.members?.get("mimeType") ?: "—").toString()
+        }
         val result = RemoteNetworkStats(
             rttMs=number(pair?.members,"currentRoundTripTime")?.times(1000),
-            frameProcessingMs=if(processing!=null && previousTime>0 && deltaFrames>0 && processing>=previousProcessing) (processing-previousProcessing)*1000/deltaFrames else if(processing==null && bufferMs!=null && decodeMs!=null) bufferMs+decodeMs else if(processing==null) targetDelay else null,
-            processingEstimated=processing==null && bufferMs!=null && decodeMs!=null,
-            processingTarget=processing==null && (bufferMs==null || decodeMs==null) && targetDelay!=null,
+            frameProcessingMs=if(useNative) nativeVideo?.lastDecodeMs else if(processing!=null && previousTime>0 && deltaFrames>0 && processing>=previousProcessing) (processing-previousProcessing)*1000/deltaFrames else if(processing==null && bufferMs!=null && decodeMs!=null) bufferMs+decodeMs else if(processing==null) targetDelay else null,
+            processingEstimated=!useNative && processing==null && bufferMs!=null && decodeMs!=null,
+            processingTarget=!useNative && processing==null && (bufferMs==null || decodeMs==null) && targetDelay!=null,
             decodeMs=decodeMs,
-            fps=number(video?.members,"framesPerSecond")?.takeIf {it>=0} ?: if(video!=null && previousTime>0 && seconds>0 && deltaFrames>=0) deltaFrames/seconds else null,
+            fps=if(useNative) {if(previousTime>0 && seconds>0 && deltaFrames>=0) deltaFrames/seconds else null} else number(video?.members,"framesPerSecond")?.takeIf {it>=0} ?: if(video!=null && previousTime>0 && seconds>0 && deltaFrames>=0) deltaFrames/seconds else null,
             mbps=if(previousTime>0 && seconds>0 && counterSource==previousCounterSource && bytes>=previousBytes) (bytes-previousBytes)*8/seconds/1_000_000 else null,
             lossPercent=if(received+lost>0) lost*100/(received+lost) else null,
             localAddress=(local?.members?.get("address") ?: local?.members?.get("ip") ?: "—").toString(),
             remoteAddress=(remote?.members?.get("address") ?: remote?.members?.get("ip") ?: "—").toString(),
-            transport=if(pair==null) "—" else "${local?.members?.get("protocol") ?: "UDP"} · ${if(local?.members?.get("candidateType")=="relay" || remote?.members?.get("candidateType")=="relay") "中转" else "直连"} · DTLS/SRTP",
-            codec=(codec?.members?.get("mimeType") ?: "—").toString(),
-            decoder=(video?.members?.get("decoderImplementation") ?: "—").toString(),
-            resolution=if(video==null) "—" else "${video.members["frameWidth"] ?: "—"} × ${video.members["frameHeight"] ?: "—"}",
+            transport=if(pair==null) "—" else "${local?.members?.get("protocol") ?: "UDP"} · ${if(local?.members?.get("candidateType")=="relay" || remote?.members?.get("candidateType")=="relay") "中转" else "直连"} · DTLS/SCTP",
+            codec=codecLabel,
+            decoder=nativeVideo?.decoderName ?: (video?.members?.get("decoderImplementation") ?: "—").toString(),
+            resolution=if(nativeVideo!=null && nativeVideo.width>0 && nativeVideo.height>0) "${nativeVideo.width} × ${nativeVideo.height}" else if(video==null) "—" else "${video.members["frameWidth"] ?: "—"} × ${video.members["frameHeight"] ?: "—"}",
         )
-        previousTime=if(video==null) 0.0 else now; previousBytes=bytes; previousFrames=frames; previousDecode=decoded;previousProcessing=processing ?: 0.0
+        previousTime=if(!hasVideoSource) 0.0 else now; previousBytes=bytes; previousFrames=frames; previousDecode=decoded;previousProcessing=processing ?: 0.0
         previousBuffered=buffered ?: 0.0;previousEmitted=emitted ?: 0.0;previousCounterSource=counterSource
         return result
     }

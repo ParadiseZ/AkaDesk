@@ -69,4 +69,8 @@ message CapabilityFlags {
   bool supports_hardware_decode = 5;
   bool supports_software_encode = 6;
   bool supports_software_decode = 7;
+  bool supports_hevc_hardware_encode = 8;
+  bool supports_h264_hardware_encode = 9;
+  bool supports_hevc_hardware_decode = 10;
+  bool supports_h264_hardware_decode = 11;
 }

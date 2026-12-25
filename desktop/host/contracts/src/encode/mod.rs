@@ -52,6 +52,40 @@ pub struct VideoEncoderHandle {
     pub started_at_ms: TimestampMs,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HardwareVideoCodecSupport {
+    pub hevc_encode: bool,
+    pub h264_encode: bool,
+    pub hevc_decode: bool,
+    pub h264_decode: bool,
+}
+
+impl HardwareVideoCodecSupport {
+    pub fn supports_hardware_encode(&self, codec: VideoCodec) -> bool {
+        match codec {
+            VideoCodec::Hevc => self.hevc_encode,
+            VideoCodec::H264 => self.h264_encode,
+            _ => false,
+        }
+    }
+
+    pub fn supports_hardware_decode(&self, codec: VideoCodec) -> bool {
+        match codec {
+            VideoCodec::Hevc => self.hevc_decode,
+            VideoCodec::H264 => self.h264_decode,
+            _ => false,
+        }
+    }
+
+    pub fn any_hardware_encode(&self) -> bool {
+        self.hevc_encode || self.h264_encode
+    }
+
+    pub fn any_hardware_decode(&self) -> bool {
+        self.hevc_decode || self.h264_decode
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct EncodedVideoPacket {
     pub codec: VideoCodec,

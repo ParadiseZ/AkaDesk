@@ -24,6 +24,10 @@ class ControlProtoCodecTest {
         assertEquals(64, intent.audio.bitrateKbps)
         assertFalse(intent.audio.muteControlledLocalPlayback)
         assertEquals(VideoCodec.VIDEO_CODEC_H264, intent.video.codec)
+        assertEquals(
+            listOf(VideoCodec.VIDEO_CODEC_HEVC, VideoCodec.VIDEO_CODEC_H264),
+            intent.video.supportedHardwareDecodeCodecsList,
+        )
         assertEquals(960, intent.video.width)
         assertEquals(540, intent.video.height)
     }

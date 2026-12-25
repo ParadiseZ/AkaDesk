@@ -1,10 +1,3 @@
-[env]
-FFMPEG_DIR = { value = "D:/Project/AkaDesk/third_party/ffmpe-win64-gpl-shared", force = true }
-FFMPEG_INCLUDE_DIR = { value = "D:/Project/AkaDesk/third_party/ffmpe-win64-gpl-shared/include", force = true }
-FFMPEG_LIB_DIR = { value = "D:/Project/AkaDesk/third_party/ffmpe-win64-gpl-shared/lib", force = true }
-LIBCLANG_PATH = { value = "D:/Program Files/LLVM/bin", force = true }
-
-
 [build]
 rustc-wrapper = "D:\\Database\\Rust\\cargo\\bin\\sccache.exe"
 [target.x86_64-pc-windows-msvc]

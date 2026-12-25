@@ -76,7 +76,7 @@ private fun RemoteSessionContent(c:ControllerCoordinator,s:ActiveRemoteSession,o
         val sampler=RemoteStatsSampler()
         while(true) {
             if(c.toolsReady) runCatching {c.applyConfirmedVideoStatus(c.toolRequest("status"))}
-            c.collectRemoteMediaStats {report -> android.os.Handler(android.os.Looper.getMainLooper()).post {if(c.activeSession?.sessionId==s.sessionId) network=sampler.sample(report)}}
+            c.collectRemoteMediaStats {report -> android.os.Handler(android.os.Looper.getMainLooper()).post {if(c.activeSession?.sessionId==s.sessionId) network=sampler.sample(report, c.nativeVideoStats())}}
             delay(2000)
         }
     }

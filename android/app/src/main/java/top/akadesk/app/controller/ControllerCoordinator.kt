@@ -12,7 +12,7 @@ import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import org.webrtc.SurfaceViewRenderer
+import android.view.SurfaceView
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.isActive
 
@@ -144,6 +144,7 @@ class ControllerCoordinator(context: Context) {
     internal fun collectRemoteMediaStats(callback: (org.webrtc.RTCStatsReport) -> Unit) {
         webRtcSession?.collectStats(callback)
     }
+    internal fun nativeVideoStats(): NativeVideoStats? = webRtcSession?.nativeVideoStats()
     fun applyDisplaySettings(mode: akadesk.v1.DisplayMode) {
         val session = activeSession ?: return
         val sessionId = session.sessionId ?: return
@@ -306,7 +307,7 @@ class ControllerCoordinator(context: Context) {
     private var webRtcSession: AndroidWebRtcSession? = null
     internal fun hasActiveAudioPlayout() = webRtcSession?.hasAudioPlayoutStarted() == true
     private var mediaGeneration = 0L
-    private var activeVideoRenderer: SurfaceViewRenderer? = null
+    private var activeVideoRenderer: SurfaceView? = null
     private var pendingSessionTarget: ControlledHostSummary? = null
     private var pendingConnectMode: ControllerConnectMode? = null
     private var pendingVerificationCode: String? = null
@@ -1070,20 +1071,21 @@ class ControllerCoordinator(context: Context) {
             stateLabel = "NEGOTIATING",
             summary = "正在发起画面",
         )
-        logInfo("Request remote session ${host.displayName} codec=${preferredVideoCodec.storageKey}")
-        controlSession?.requestRemoteSession(preferredVideoCodec.wireCodec)
+        val hwDecodeCodecs = HardwareVideoDecoder.probeHardwareDecodeCodecs()
+        logInfo("Request remote session ${host.displayName} codec=${preferredVideoCodec.storageKey} hwDecode=$hwDecodeCodecs")
+        controlSession?.requestRemoteSession(preferredVideoCodec.wireCodec, hwDecodeCodecs)
     }
 
-    fun bindActiveVideoRenderer(renderer: SurfaceViewRenderer) {
+    fun bindActiveVideoRenderer(renderer: SurfaceView) {
         activeVideoRenderer = renderer
         webRtcSession?.bindRenderer(renderer)
     }
 
-    fun releaseActiveVideoRenderer(renderer: SurfaceViewRenderer) {
+    fun releaseActiveVideoRenderer(renderer: SurfaceView) {
         if (activeVideoRenderer === renderer) {
             activeVideoRenderer = null
         }
-        webRtcSession?.releaseRenderer(renderer) ?: renderer.release()
+        webRtcSession?.releaseRenderer(renderer)
     }
 
     fun hasActiveRemoteVideoTrack(sessionId: String?): Boolean {

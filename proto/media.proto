@@ -33,7 +33,9 @@ message VideoPreference {
   uint32 height = 3;
   uint32 fps = 4;
   uint32 bitrate_kbps = 5;
-  bool allow_same_codec_software_fallback = 6;
+  reserved 6;
+  reserved "allow_same_codec_software_fallback";
+  repeated VideoCodec supported_hardware_decode_codecs = 7;
 }
 
 message AudioPreference {

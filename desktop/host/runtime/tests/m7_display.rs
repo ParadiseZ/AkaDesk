@@ -89,8 +89,12 @@ fn real_display_changes_readback_and_restore() {
             .apply("acceptance", &display.display_id.0, changed.clone())
             .unwrap();
         assert_eq!(backend.read(&display.display_id.0).unwrap(), changed);
-        let frame = host_windows::cap::capture_primary_display_bgra().unwrap();
-        assert_eq!((frame.width, frame.height), (changed.width, changed.height));
+        let gpu = host_windows::cap::dxgi::GpuDeviceContext::for_hardware_adapter().unwrap();
+        let duplicator = host_windows::cap::dxgi::DxgiDuplicator::open_primary(gpu).unwrap();
+        assert_eq!(
+            (duplicator.width, duplicator.height),
+            (changed.width, changed.height)
+        );
         println!("Applied and captured: {changed:?}");
     }
     guard.state.finish("acceptance").unwrap();

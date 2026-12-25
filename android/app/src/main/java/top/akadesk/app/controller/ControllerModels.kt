@@ -84,46 +84,32 @@ enum class ControllerVideoCodecPreset(
     val wireCodec: VideoCodec?,
     val runtimeReady: Boolean,
 ) {
-    H264(
-        storageKey = "h264",
-        title = "H.264",
-        detail = "当前 M4 主链路已打通的实际调试选项。",
-        wireCodec = VideoCodec.VIDEO_CODEC_H264,
+    Auto(
+        storageKey = "auto",
+        title = "自动（HEVC 优先）",
+        detail = "优先硬件 HEVC，不支持时自动回退硬件 H.264。",
+        wireCodec = VideoCodec.VIDEO_CODEC_UNSPECIFIED,
         runtimeReady = true,
     ),
     Hevc(
         storageKey = "hevc",
-        title = "H.265 / HEVC",
-        detail = "预留项，等 Host 与 Android 解码链路补齐后进入真实联调。",
+        title = "H.265 / HEVC（硬解）",
+        detail = "路线 A 原生 MediaCodec 硬解，不支持时回退硬件 H.264。",
         wireCodec = VideoCodec.VIDEO_CODEC_HEVC,
-        runtimeReady = false,
+        runtimeReady = true,
     ),
-    Vp8(
-        storageKey = "vp8",
-        title = "VP8",
-        detail = "预留项，后续用于 WebRTC 兼容路径对比。",
-        wireCodec = VideoCodec.VIDEO_CODEC_VP8,
-        runtimeReady = false,
-    ),
-    Vp9(
-        storageKey = "vp9",
-        title = "VP9",
-        detail = "预留项，后续用于兼容路径和编码质量对比。",
-        wireCodec = VideoCodec.VIDEO_CODEC_VP9,
-        runtimeReady = false,
-    ),
-    Av1(
-        storageKey = "av1",
-        title = "AV1",
-        detail = "预留项，后续用于高压缩率调试。",
-        wireCodec = VideoCodec.VIDEO_CODEC_AV1,
-        runtimeReady = false,
+    H264(
+        storageKey = "h264",
+        title = "H.264（硬解）",
+        detail = "路线 A 原生 MediaCodec H.264 硬解。",
+        wireCodec = VideoCodec.VIDEO_CODEC_H264,
+        runtimeReady = true,
     ),
     ;
 
     companion object {
         fun fromStorageKey(storageKey: String?): ControllerVideoCodecPreset {
-            return entries.firstOrNull { it.storageKey == storageKey } ?: H264
+            return entries.firstOrNull { it.storageKey == storageKey } ?: Auto
         }
     }
 }

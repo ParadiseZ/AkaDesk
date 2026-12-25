@@ -1151,19 +1151,25 @@ fn handle_envelope(
                     ),
                 );
             }
-            let prepared = match crate::video::prepare_h264_session(&intent) {
+            let prepared = match crate::video::prepare_video_session(&intent) {
                 Ok(prepared) => prepared,
                 Err(err) => {
+                    let code = if err.starts_with(crate::video::HW_ENCODER_UNAVAILABLE) {
+                        crate::video::HW_ENCODER_UNAVAILABLE
+                    } else {
+                        "MEDIA_VIDEO_PREPARE_FAILED"
+                    };
                     return send_start_session_rejected(
                         &state.diagnostics,
                         websocket,
                         &envelope.request_id,
                         intent.session_id,
-                        simple_error("MEDIA_H264_PREPARE_FAILED", &err),
-                    )
+                        simple_error(code, &err),
+                    );
                 }
             };
             let prepared_spec = prepared.spec.clone();
+            let codec_candidates = prepared.codec_candidates.clone();
 
             let snapshot = state
                 .sessions
@@ -1203,14 +1209,15 @@ fn handle_envelope(
                 .lock()
                 .map_err(video_stream_lock_err)?
                 .begin_session(snapshot.session_id.clone());
-            let streaming_startup = crate::video::spawn_h264_streaming_loop(
+            let streaming_startup = crate::video::spawn_video_streaming_loop(
                 Arc::clone(&state.sessions),
                 Arc::clone(&state.video_streams),
                 snapshot.session_id.clone(),
                 prepared_spec,
+                codec_candidates,
             )
             .map_err(|err| io::Error::new(io::ErrorKind::Other, err))?;
-            let streaming = match streaming_startup.recv_timeout(Duration::from_millis(1_500)) {
+            let _streaming = match streaming_startup.recv_timeout(Duration::from_millis(4_000)) {
                 Ok(Ok(streaming)) => streaming,
                 Ok(Err(err)) => {
                     let _ = state
@@ -1227,12 +1234,17 @@ fn handle_envelope(
                     if let Ok(mut signaling) = state.signaling.lock() {
                         signaling.finish_session(&snapshot.session_id);
                     }
+                    let code = if err.starts_with(crate::video::HW_ENCODER_UNAVAILABLE) {
+                        crate::video::HW_ENCODER_UNAVAILABLE
+                    } else {
+                        "MEDIA_VIDEO_STREAMING_FAILED"
+                    };
                     return send_start_session_rejected(
                         &state.diagnostics,
                         websocket,
                         &envelope.request_id,
                         snapshot.session_id,
-                        simple_error("MEDIA_H264_STREAMING_FAILED", &err),
+                        simple_error(code, &err),
                     );
                 }
                 Err(RecvTimeoutError::Timeout) => {
@@ -1256,8 +1268,8 @@ fn handle_envelope(
                         &envelope.request_id,
                         snapshot.session_id,
                         simple_error(
-                            "MEDIA_H264_STREAMING_TIMEOUT",
-                            "The continuous H.264 streaming loop did not produce its first frame before timeout.",
+                            "MEDIA_VIDEO_STREAMING_TIMEOUT",
+                            "The hardware video streaming loop did not produce its first frame before timeout.",
                         ),
                     );
                 }
@@ -1282,8 +1294,8 @@ fn handle_envelope(
                         &envelope.request_id,
                         snapshot.session_id,
                         simple_error(
-                            "MEDIA_H264_STREAMING_DISCONNECTED",
-                            "The continuous H.264 streaming loop exited before reporting its first frame.",
+                            "MEDIA_VIDEO_STREAMING_DISCONNECTED",
+                            "The hardware video streaming loop exited before reporting its first frame.",
                         ),
                     );
                 }
@@ -1385,7 +1397,7 @@ fn handle_envelope(
                     }
                 }
             }
-            let transport_startup = crate::transport::spawn_h264_webrtc_transport_loop(
+            let transport_startup = crate::transport::spawn_webrtc_transport_loop(
                 Arc::clone(&state.sessions),
                 Arc::clone(&state.video_streams),
                 Arc::clone(&state.signaling),
@@ -1393,12 +1405,6 @@ fn handle_envelope(
                 Arc::clone(&state.audio_streams),
                 Arc::clone(&state.input),
                 snapshot.session_id.clone(),
-                snapshot
-                    .video
-                    .as_ref()
-                    .map(|video| video.fps)
-                    .unwrap_or_default(),
-                streaming.rtp_fmtp_line.clone(),
             )
             .map_err(|err| {
                 if let Ok(mut registry) = state.sessions.lock() {
@@ -2513,10 +2519,14 @@ pub fn default_capability_flags() -> CapabilityFlags {
         supports_audio: cfg!(windows),
         supports_input: cfg!(windows),
         supports_display_control: cfg!(windows),
-        supports_hardware_encode: video_support.has_h264_hardware_encoder,
+        supports_hardware_encode: video_support.any_hardware_encoder(),
         supports_hardware_decode: false,
-        supports_software_encode: video_support.has_h264_software_encoder,
-        supports_software_decode: video_support.has_h264_decoder,
+        supports_software_encode: false,
+        supports_software_decode: false,
+        supports_hevc_hardware_encode: video_support.has_hevc_hardware_encoder,
+        supports_h264_hardware_encode: video_support.has_h264_hardware_encoder,
+        supports_hevc_hardware_decode: false,
+        supports_h264_hardware_decode: false,
     }
 }
 

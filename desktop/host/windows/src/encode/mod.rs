@@ -1,4 +1,8 @@
+#[cfg(windows)]
+pub mod mf;
+
 #[derive(Debug, Default)]
 pub struct WindowsEncodeBackendPlan {
-    pub h264_required: bool,
+    pub hevc_preferred: bool,
+    pub h264_fallback: bool,
 }

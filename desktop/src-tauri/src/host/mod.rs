@@ -46,7 +46,6 @@ impl HostSupervisor {
 
         self.ipc_name = format!("akadesk.desktop.{}", std::process::id());
         let host_runtime_bin = resolve_host_runtime_bin(self.resource_dir.as_deref())?;
-        let ffmpeg_bin_dir = resolve_local_ffmpeg_bin_dir(&host_runtime_bin)?;
 
         let mut command = Command::new(host_runtime_bin);
         command
@@ -55,7 +54,6 @@ impl HostSupervisor {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit());
-        prepend_path_env(&mut command, &ffmpeg_bin_dir);
 
         self.child = Some(command.spawn()?);
         self.generation += 1;
@@ -216,59 +214,4 @@ fn host_runtime_executable_name() -> OsString {
         name.push(".exe");
     }
     name
-}
-
-fn resolve_local_ffmpeg_bin_dir(runtime_bin: &Path) -> io::Result<PathBuf> {
-    if let Some(path) = std::env::var_os("AKADESK_FFMPEG_BIN") {
-        let candidate = PathBuf::from(path);
-        if candidate.exists() {
-            return Ok(candidate);
-        }
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("AKADESK_FFMPEG_BIN does not exist: {}", candidate.display()),
-        ));
-    }
-
-    if let Some(dir) = runtime_bin.parent() {
-        if dir.join("avcodec-62.dll").is_file() && dir.join("avutil-60.dll").is_file() {
-            return Ok(dir.to_path_buf());
-        }
-    }
-    if !cfg!(debug_assertions) {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "打包资源缺少 FFmpeg DLL",
-        ));
-    }
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let candidate = manifest_dir
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing desktop directory"))?
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing workspace root"))?
-        .join("third_party")
-        .join("ffmpe-win64-gpl-shared")
-        .join("bin");
-
-    if candidate.exists() {
-        return Ok(candidate);
-    }
-
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        format!(
-            "local ffmpeg bin directory not found: {}",
-            candidate.display()
-        ),
-    ))
-}
-
-fn prepend_path_env(command: &mut Command, extra_dir: &Path) {
-    let mut value = OsString::from(extra_dir.as_os_str());
-    if let Some(existing) = std::env::var_os("PATH") {
-        value.push(if cfg!(windows) { ";" } else { ":" });
-        value.push(existing);
-    }
-    command.env("PATH", value);
 }
