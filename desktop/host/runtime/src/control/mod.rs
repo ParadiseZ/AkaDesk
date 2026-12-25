@@ -2515,18 +2515,19 @@ fn flush_local_signaling_events(
 
 pub fn default_capability_flags() -> CapabilityFlags {
     let video_support = crate::video::detect_runtime_video_support();
+    let decode_support = crate::video::detect_runtime_decode_support();
     CapabilityFlags {
         supports_audio: cfg!(windows),
         supports_input: cfg!(windows),
         supports_display_control: cfg!(windows),
         supports_hardware_encode: video_support.any_hardware_encoder(),
-        supports_hardware_decode: false,
+        supports_hardware_decode: decode_support.any_hardware_decoder(),
         supports_software_encode: false,
         supports_software_decode: false,
         supports_hevc_hardware_encode: video_support.has_hevc_hardware_encoder,
         supports_h264_hardware_encode: video_support.has_h264_hardware_encoder,
-        supports_hevc_hardware_decode: false,
-        supports_h264_hardware_decode: false,
+        supports_hevc_hardware_decode: decode_support.has_hevc_hardware_decoder,
+        supports_h264_hardware_decode: decode_support.has_h264_hardware_decoder,
     }
 }
 

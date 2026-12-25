@@ -33,6 +33,11 @@ pub fn presentation(code: &str) -> (&'static str, &'static str, bool) {
         "IPC_CONNECTION_RECOVERED" => ("电脑服务连接已恢复", "", false),
         "HOST_SERVICE_RESTARTED" => ("电脑服务已重新启动", "原连接已结束，请重新连接", true),
         "DIAGNOSTIC_EXPORT_FAILED" => ("诊断导出失败", "检查磁盘空间后重试", true),
+        "CONTROLLER_SESSION_STARTED" => ("正在连接远程电脑", "", false),
+        "CONTROLLER_SESSION_STREAMING" => ("已打开原生远控窗口", "", false),
+        "CONTROLLER_SESSION_CLOSED" => ("远控会话已结束", "", false),
+        "CONTROLLER_SESSION_FAILED" => ("远程连接失败", "检查目标地址、验证码及硬件解码支持后重试", true),
+        _ if code.starts_with("CONTROLLER_") => ("远程连接异常", "检查目标地址与网络后重试", true),
         _ if code.starts_with("DISPLAY_") => ("显示设置未能完成", "刷新显示设置后重试", true),
         _ if code.starts_with("MEDIA_") || code.starts_with("AUDIO_") => {
             ("音视频连接异常", "检查网络与音视频设置后重新连接", true)

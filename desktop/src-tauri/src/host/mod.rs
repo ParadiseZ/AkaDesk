@@ -113,9 +113,41 @@ impl HostSupervisor {
             .stop_session(session_id)
     }
 
-    pub fn connect_event_client(&mut self, timeout: Duration) -> io::Result<IpcClient> {
+    pub fn discover_devices(
+        &mut self,
+        timeout_ms: u32,
+    ) -> io::Result<host_ipc::types::DiscoverDevicesResponse> {
         self.ensure_started()?;
-        self.connect_client(timeout)
+        self.connect_client(Duration::from_secs(2))?
+            .discover_devices(timeout_ms)
+    }
+
+    pub fn start_controller_session(
+        &mut self,
+        request: host_ipc::types::StartControllerSessionRequest,
+    ) -> io::Result<host_ipc::types::StartControllerSessionResponse> {
+        self.ensure_started()?;
+        self.connect_client(Duration::from_secs(2))?
+            .start_controller_session(request)
+    }
+
+    pub fn stop_controller_session(
+        &mut self,
+        session_id: String,
+    ) -> io::Result<host_ipc::types::StopControllerSessionResponse> {
+        self.ensure_started()?;
+        self.connect_client(Duration::from_secs(2))?
+            .stop_controller_session(session_id)
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn connect_event_client(&mut self, timeout: Duration) -> io::Result<(u64, IpcClient)> {
+        self.ensure_started()?;
+        let client = self.connect_client(timeout)?;
+        Ok((self.generation, client))
     }
 
     pub fn stop(&mut self) {

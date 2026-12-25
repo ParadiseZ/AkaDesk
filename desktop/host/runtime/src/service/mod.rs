@@ -37,6 +37,7 @@ pub struct RuntimeService {
     video_streams: SharedVideoStreamState,
     diagnostics: SharedDiagnosticBuffer,
     state_signal: SharedStateSignal,
+    controller: Arc<crate::controller::ControllerSessionManager>,
 }
 
 impl RuntimeService {
@@ -153,6 +154,13 @@ impl RuntimeService {
                 ),
             );
         }
+        let controller = Arc::new(crate::controller::ControllerSessionManager::new(
+            base_dir,
+            host_identity.device_id.clone(),
+            host_identity.display_name.clone(),
+            Arc::clone(&diagnostics),
+            Arc::clone(&state_signal),
+        ));
         Ok(Self {
             host_identity,
             sessions,
@@ -162,6 +170,7 @@ impl RuntimeService {
             video_streams,
             diagnostics,
             state_signal,
+            controller,
         })
     }
 
@@ -203,6 +212,104 @@ impl RuntimeService {
 
     pub fn video_streams(&self) -> &SharedVideoStreamState {
         &self.video_streams
+    }
+
+    pub fn controller(&self) -> &Arc<crate::controller::ControllerSessionManager> {
+        &self.controller
+    }
+
+    pub fn discover_devices(&self, timeout_ms: u32) -> host_ipc::types::DiscoverDevicesResponse {
+        let timeout = std::time::Duration::from_millis(timeout_ms.clamp(200, 5_000) as u64);
+        match crate::discovery::browse_presence(timeout, &self.host_identity.device_id) {
+            Ok(list) => host_ipc::types::DiscoverDevicesResponse {
+                devices: list
+                    .into_iter()
+                    .filter_map(|p| {
+                        let id = p.identity?;
+                        let platform = match id.platform {
+                            x if x == crate::generated::v1::PlatformKind::Windows as i32 => {
+                                "windows"
+                            }
+                            x if x == crate::generated::v1::PlatformKind::Android as i32 => {
+                                "android"
+                            }
+                            x if x == crate::generated::v1::PlatformKind::Linux as i32 => "linux",
+                            x if x == crate::generated::v1::PlatformKind::Macos as i32 => "macos",
+                            _ => "unknown",
+                        }
+                        .to_string();
+                        Some(host_ipc::types::DiscoveredDeviceSnapshot {
+                            device_id: id.device_id,
+                            display_name: id.display_name,
+                            hostname: id.hostname,
+                            platform,
+                            lan_address: p.lan_address,
+                            control_port: p.control_port,
+                            paired: p.paired,
+                            last_seen_ms: p.last_seen_ms,
+                        })
+                    })
+                    .collect(),
+                error: None,
+            },
+            Err(err) => host_ipc::types::DiscoverDevicesResponse {
+                devices: Vec::new(),
+                error: Some(host_ipc::types::ErrorInfo {
+                    code: "DISCOVERY_FAILED".to_string(),
+                    message: err.to_string(),
+                    retryable: true,
+                    detail: String::new(),
+                }),
+            },
+        }
+    }
+
+    pub fn start_controller_session(
+        &self,
+        request: host_ipc::types::StartControllerSessionRequest,
+    ) -> host_ipc::types::StartControllerSessionResponse {
+        match self.controller.start_session(request) {
+            Ok(session) => host_ipc::types::StartControllerSessionResponse {
+                session_id: session.session_id.clone(),
+                accepted: true,
+                session: Some(session),
+                error: None,
+            },
+            Err(err) => host_ipc::types::StartControllerSessionResponse {
+                session_id: String::new(),
+                accepted: false,
+                session: None,
+                error: Some(host_ipc::types::ErrorInfo {
+                    code: "CONTROLLER_START_FAILED".to_string(),
+                    message: err,
+                    retryable: false,
+                    detail: String::new(),
+                }),
+            },
+        }
+    }
+
+    pub fn stop_controller_session(
+        &self,
+        session_id: &str,
+    ) -> host_ipc::types::StopControllerSessionResponse {
+        let stopped = self.controller.stop_session(session_id);
+        host_ipc::types::StopControllerSessionResponse {
+            session_id: session_id.to_string(),
+            stopped,
+            error: None,
+        }
+    }
+
+    pub fn controller_session_response(&self) -> host_ipc::types::ControllerSessionResponse {
+        host_ipc::types::ControllerSessionResponse {
+            session: self.controller.snapshot(),
+            error: None,
+        }
+    }
+
+    pub fn ipc_controller_session_changed(&self) -> host_ipc::types::ControllerSessionChanged {
+        self.controller.changed_event()
     }
 
     pub fn runtime_status_response(&self) -> RuntimeStatusResponse {

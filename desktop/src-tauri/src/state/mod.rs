@@ -1,9 +1,11 @@
 use crate::diagnostics::ShellDiagnosticState;
 use crate::host::HostSupervisor;
+use host_ipc::client::{IpcClient, IpcEvent};
 use host_ipc::types::{
-    CapabilitySnapshot, DiagnosticEntry, DiagnosticSnapshot, HostIdentitySnapshot,
-    HostOverviewSnapshot, HostSettingsSnapshot, PendingRemoteRequestSnapshot,
-    RuntimeStatusSnapshot, VideoStreamSnapshot,
+    CapabilitySnapshot, ControllerSessionSnapshot, DiagnosticEntry, DiagnosticSnapshot,
+    DiscoveredDeviceSnapshot, HostIdentitySnapshot, HostOverviewSnapshot, HostSettingsSnapshot,
+    PendingRemoteRequestSnapshot, RuntimeStatusSnapshot, StartControllerSessionRequest,
+    VideoStreamSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -12,6 +14,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Default)]
+struct CachedHostState {
+    runtime_status: Option<RuntimeStatusSnapshot>,
+    capability: Option<CapabilitySnapshot>,
+    host_overview: Option<HostOverviewSnapshot>,
+    diagnostics_entries: Vec<DiagnosticEntry>,
+    diagnostics_snapshot: Option<DiagnosticSnapshot>,
+    controller_session: Option<ControllerSessionSnapshot>,
+    initialized: bool,
+}
 
 #[derive(Debug)]
 pub struct AppState {
@@ -23,6 +36,7 @@ pub struct AppState {
     connection_lost: AtomicBool,
     last_snapshot: Mutex<Option<ShellSnapshot>>,
     seen_host_generation: Mutex<u64>,
+    cached_host: Mutex<CachedHostState>,
 }
 
 impl AppState {
@@ -50,6 +64,7 @@ impl AppState {
             connection_lost: AtomicBool::new(false),
             last_snapshot: Mutex::new(None),
             seen_host_generation: Mutex::new(0),
+            cached_host: Mutex::new(CachedHostState::default()),
         };
         let _ = state.push_shell_message(ShellMessage::info(
             "DESKTOP_SHELL_READY",
@@ -77,6 +92,62 @@ impl AppState {
         }
     }
 
+    pub fn connect_event_stream(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<(u64, IpcClient), String> {
+        self.supervisor
+            .lock()
+            .map_err(lock_err)?
+            .connect_event_client(timeout)
+            .map_err(|err| err.to_string())
+    }
+
+    pub fn record_host_generation(&self, generation: u64) {
+        if let Ok(mut seen) = self.seen_host_generation.lock() {
+            if *seen > 0 && generation > *seen {
+                let _ = self.push_shell_message(ShellMessage::warning("HOST_SERVICE_RESTARTED", ""));
+            }
+            *seen = generation;
+        }
+    }
+
+    pub fn apply_ipc_event(&self, event: IpcEvent) -> Result<Option<ShellSnapshot>, String> {
+        if self.shutting_down.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        {
+            let mut cache = self.cached_host.lock().map_err(lock_err)?;
+            match event {
+                IpcEvent::RuntimeStatus(ev) => {
+                    cache.runtime_status = ev.status;
+                }
+                IpcEvent::CapabilitySnapshot(ev) => {
+                    cache.capability = ev.snapshot;
+                }
+                IpcEvent::HostOverview(ev) => {
+                    cache.host_overview = ev.overview;
+                }
+                IpcEvent::Diagnostics(ev) => {
+                    if let Ok(mut logs) = self.diagnostics.lock() {
+                        logs.ingest(&ev.entries);
+                    }
+                    cache.diagnostics_entries = ev.entries;
+                    cache.diagnostics_snapshot = ev.snapshot;
+                }
+                IpcEvent::ControllerSession(ev) => {
+                    cache.controller_session = ev.session;
+                }
+            }
+            cache.initialized =
+                cache.runtime_status.is_some() && cache.capability.is_some() && cache.host_overview.is_some();
+            if !cache.initialized {
+                return Ok(None);
+            }
+        }
+        self.build_snapshot_from_cache().map(Some)
+    }
+
     pub fn ensure_host_started(&self) -> Result<(), String> {
         self.supervisor
             .lock()
@@ -95,24 +166,37 @@ impl AppState {
             .map_err(lock_err)?
             .fetch_snapshot()
             .map_err(|err| err.to_string())?;
-        let shell_settings = self.shell_store.lock().map_err(lock_err)?.settings.clone();
-        let restarted = {
-            let mut seen = self.seen_host_generation.lock().map_err(lock_err)?;
-            let restarted = *seen > 0 && host_bundle.generation > *seen;
-            *seen = host_bundle.generation;
-            restarted
-        };
-        if restarted {
-            self.push_shell_message(ShellMessage::warning("HOST_SERVICE_RESTARTED", ""))?;
-        }
+        self.record_host_generation(host_bundle.generation);
         if let Ok(mut logs) = self.diagnostics.lock() {
             logs.ingest(&host_bundle.diagnostics.entries);
         }
-        let mut messages = host_bundle
-            .diagnostics
-            .entries
-            .iter()
-            .cloned()
+        {
+            let mut cache = self.cached_host.lock().map_err(lock_err)?;
+            cache.runtime_status = host_bundle.runtime_status.status;
+            cache.capability = host_bundle.capability_snapshot.snapshot;
+            cache.host_overview = host_bundle.host_overview.overview;
+            cache.diagnostics_entries = host_bundle.diagnostics.entries;
+            cache.diagnostics_snapshot = host_bundle.diagnostics.snapshot;
+            cache.initialized = true;
+        }
+        self.build_snapshot_from_cache()
+    }
+
+    fn build_snapshot_from_cache(&self) -> Result<ShellSnapshot, String> {
+        let (runtime_status, capability, host_overview, diag_entries, diag_snap, controller_session) = {
+            let cache = self.cached_host.lock().map_err(lock_err)?;
+            (
+                cache.runtime_status.clone().unwrap_or_default(),
+                cache.capability.clone().unwrap_or_default(),
+                cache.host_overview.clone().unwrap_or_default(),
+                cache.diagnostics_entries.clone(),
+                cache.diagnostics_snapshot.clone(),
+                cache.controller_session.clone(),
+            )
+        };
+        let shell_settings = self.shell_store.lock().map_err(lock_err)?.settings.clone();
+        let mut messages = diag_entries
+            .into_iter()
             .map(ShellMessage::from_host)
             .collect::<Vec<_>>();
         messages.extend(
@@ -127,9 +211,6 @@ impl AppState {
             messages = messages.split_off(messages.len() - 40);
         }
 
-        let runtime_status = host_bundle.runtime_status.status.unwrap_or_default();
-        let capability = host_bundle.capability_snapshot.snapshot.unwrap_or_default();
-        let host_overview = host_bundle.host_overview.overview.unwrap_or_default();
         let incoming_request = host_overview
             .pending_remote_request
             .clone()
@@ -171,9 +252,7 @@ impl AppState {
             .map(|input| input.supports_pointer && input.supports_keyboard)
             .unwrap_or(false);
 
-        let mut diagnostic_summary = host_bundle
-            .diagnostics
-            .snapshot
+        let mut diagnostic_summary = diag_snap
             .map(DiagnosticSnapshotView::from)
             .unwrap_or_default();
         if let Some(previous) = self.last_snapshot.lock().map_err(lock_err)?.as_ref() {
@@ -205,6 +284,7 @@ impl AppState {
             diagnostics: diagnostic_summary,
             incoming_request,
             active_session,
+            controller_session: controller_session.map(ControllerSessionView::from),
             updated_at_ms: now_ms(),
         };
         *self.last_snapshot.lock().map_err(lock_err)? = Some(snapshot.clone());
@@ -270,7 +350,62 @@ impl AppState {
         &self,
         _request: RemoteConnectRequest,
     ) -> Result<ShellActionReceipt, String> {
-        Err("当前版本仅支持由 Android 连接此电脑，桌面主控尚未开放".to_string())
+        Err("请使用桌面原生远控连接（start_controller_session）".to_string())
+    }
+
+    pub fn discover_devices(&self, timeout_ms: u32) -> Result<Vec<DiscoveredDeviceView>, String> {
+        let response = self
+            .supervisor
+            .lock()
+            .map_err(lock_err)?
+            .discover_devices(timeout_ms)
+            .map_err(|err| err.to_string())?;
+        if let Some(error) = response.error {
+            return Err(error.message);
+        }
+        Ok(response
+            .devices
+            .into_iter()
+            .map(DiscoveredDeviceView::from)
+            .collect())
+    }
+
+    pub fn start_controller_session(
+        &self,
+        input: StartControllerInput,
+    ) -> Result<ShellSnapshot, String> {
+        let response = self
+            .supervisor
+            .lock()
+            .map_err(lock_err)?
+            .start_controller_session(StartControllerSessionRequest {
+                host_address: input.host_address,
+                control_port: input.control_port.unwrap_or(46661),
+                host_device_id: input.host_device_id.unwrap_or_default(),
+                access_code: input.access_code,
+                requested_codec: input.requested_codec.unwrap_or_default(),
+            })
+            .map_err(|err| err.to_string())?;
+        if let Some(error) = response.error {
+            return Err(error.message);
+        }
+        if let Ok(mut cache) = self.cached_host.lock() {
+            cache.controller_session = response.session;
+        }
+        self.build_snapshot_from_cache()
+    }
+
+    pub fn stop_controller_session(&self, session_id: &str) -> Result<ShellSnapshot, String> {
+        let response = self
+            .supervisor
+            .lock()
+            .map_err(lock_err)?
+            .stop_controller_session(session_id.to_owned())
+            .map_err(|err| err.to_string())?;
+        if let Some(error) = response.error {
+            return Err(error.message);
+        }
+        self.bootstrap_snapshot()
     }
 
     pub fn preview_incoming_request(&self) -> Result<ShellSnapshot, String> {
@@ -451,6 +586,7 @@ pub struct ShellSnapshot {
     pub diagnostics: DiagnosticSnapshotView,
     pub incoming_request: Option<IncomingRequestPreview>,
     pub active_session: Option<ActiveSessionPresentation>,
+    pub controller_session: Option<ControllerSessionView>,
     pub updated_at_ms: i64,
 }
 
@@ -841,6 +977,7 @@ mod export_tests {
             diagnostics: Default::default(),
             incoming_request: None,
             active_session: None,
+            controller_session: None,
             updated_at_ms: 0,
         };
         let report = diagnostic_report(Some(&snapshot), false, &[]);
@@ -895,6 +1032,98 @@ pub struct ActiveSessionPresentation {
 pub struct RemoteConnectRequest {
     pub remote_device_id: String,
     pub access_code: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartControllerInput {
+    pub host_address: String,
+    pub control_port: Option<u32>,
+    pub host_device_id: Option<String>,
+    pub access_code: String,
+    pub requested_codec: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredDeviceView {
+    pub device_id: String,
+    pub display_name: String,
+    pub hostname: String,
+    pub platform: String,
+    pub lan_address: String,
+    pub control_port: u32,
+    pub paired: bool,
+    pub last_seen_ms: i64,
+}
+
+impl From<DiscoveredDeviceSnapshot> for DiscoveredDeviceView {
+    fn from(v: DiscoveredDeviceSnapshot) -> Self {
+        Self {
+            device_id: v.device_id,
+            display_name: v.display_name,
+            hostname: v.hostname,
+            platform: v.platform,
+            lan_address: v.lan_address,
+            control_port: v.control_port,
+            paired: v.paired,
+            last_seen_ms: v.last_seen_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ControllerSessionView {
+    pub session_id: String,
+    pub state_label: String,
+    pub host_device_id: String,
+    pub peer_name: String,
+    pub host_address: String,
+    pub control_port: u32,
+    pub codec_label: String,
+    pub decoder_name: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub frames_decoded: u64,
+    pub packets_received: u64,
+    pub packets_lost: u64,
+    pub jitter_ms: f64,
+    pub bitrate_kbps: u32,
+    pub muted: bool,
+    pub relative_mouse: bool,
+    pub latest_error: String,
+    pub started_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+impl From<ControllerSessionSnapshot> for ControllerSessionView {
+    fn from(v: ControllerSessionSnapshot) -> Self {
+        Self {
+            session_id: v.session_id,
+            state_label: v.state_label,
+            host_device_id: v.host_device_id,
+            peer_name: v.peer_name,
+            host_address: v.host_address,
+            control_port: v.control_port,
+            codec_label: v.codec_label,
+            decoder_name: v.decoder_name,
+            width: v.width,
+            height: v.height,
+            fps: v.fps,
+            frames_decoded: v.frames_decoded,
+            packets_received: v.packets_received,
+            packets_lost: v.packets_lost,
+            jitter_ms: v.jitter_ms,
+            bitrate_kbps: v.bitrate_kbps,
+            muted: v.muted,
+            relative_mouse: v.relative_mouse,
+            latest_error: v.latest_error,
+            started_at_ms: v.started_at_ms,
+            updated_at_ms: v.updated_at_ms,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]

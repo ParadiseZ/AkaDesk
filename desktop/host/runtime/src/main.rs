@@ -3,9 +3,11 @@ use host_ipc::types::{
     GetCapabilitySnapshotRequest, GetDiagnosticsRequest, GetHostOverviewRequest,
     GetRuntimeStatusRequest, IpcEnvelope, IpcMessageKind, RefreshTemporaryVerificationCodeRequest,
     RespondPendingRemoteRequestRequest, UpdateHostSettingsRequest, CAPABILITY_SNAPSHOT_CHANGED,
-    DIAGNOSTICS_CHANGED, GET_CAPABILITY_SNAPSHOT, GET_DIAGNOSTICS, GET_HOST_OVERVIEW,
-    GET_RUNTIME_STATUS, HOST_OVERVIEW_CHANGED, REFRESH_TEMPORARY_VERIFICATION_CODE,
-    RESPOND_PENDING_REMOTE_REQUEST, RUNTIME_STATUS_CHANGED, UPDATE_HOST_SETTINGS,
+    CONTROLLER_SESSION_CHANGED, DIAGNOSTICS_CHANGED, DISCOVER_DEVICES, GET_CAPABILITY_SNAPSHOT,
+    GET_CONTROLLER_SESSION, GET_DIAGNOSTICS, GET_HOST_OVERVIEW, GET_RUNTIME_STATUS,
+    HOST_OVERVIEW_CHANGED, REFRESH_TEMPORARY_VERIFICATION_CODE, RESPOND_PENDING_REMOTE_REQUEST,
+    RUNTIME_STATUS_CHANGED, START_CONTROLLER_SESSION, STOP_CONTROLLER_SESSION,
+    UPDATE_HOST_SETTINGS,
 };
 use host_runtime::control::spawn_control_server;
 use host_runtime::discovery::publish_presence;
@@ -187,6 +189,46 @@ impl IpcRequestHandler for RuntimeIpcHandler {
                     self.service.diagnostics_response(),
                 )
             }
+            DISCOVER_DEVICES => {
+                let request =
+                    host_ipc::types::DiscoverDevicesRequest::decode(&envelope.payload[..])
+                        .map_err(decode_err)?;
+                response_envelope(
+                    envelope.request_id,
+                    host_ipc::types::DISCOVER_DEVICES_RESPONSE,
+                    self.service.discover_devices(request.timeout_ms),
+                )
+            }
+            GET_CONTROLLER_SESSION => {
+                let _ =
+                    host_ipc::types::GetControllerSessionRequest::decode(&envelope.payload[..])
+                        .map_err(decode_err)?;
+                response_envelope(
+                    envelope.request_id,
+                    host_ipc::types::CONTROLLER_SESSION_RESPONSE,
+                    self.service.controller_session_response(),
+                )
+            }
+            START_CONTROLLER_SESSION => {
+                let request =
+                    host_ipc::types::StartControllerSessionRequest::decode(&envelope.payload[..])
+                        .map_err(decode_err)?;
+                response_envelope(
+                    envelope.request_id,
+                    host_ipc::types::START_CONTROLLER_SESSION_RESPONSE,
+                    self.service.start_controller_session(request),
+                )
+            }
+            STOP_CONTROLLER_SESSION => {
+                let request =
+                    host_ipc::types::StopControllerSessionRequest::decode(&envelope.payload[..])
+                        .map_err(decode_err)?;
+                response_envelope(
+                    envelope.request_id,
+                    host_ipc::types::STOP_CONTROLLER_SESSION_RESPONSE,
+                    self.service.stop_controller_session(&request.session_id),
+                )
+            }
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("unsupported IPC message type: {other}"),
@@ -216,6 +258,11 @@ fn snapshot_events(service: &RuntimeService) -> Vec<IpcEnvelope> {
             "event-diagnostics",
             DIAGNOSTICS_CHANGED,
             service.ipc_diagnostics_changed(),
+        ),
+        event_envelope(
+            "event-controller-session",
+            CONTROLLER_SESSION_CHANGED,
+            service.ipc_controller_session_changed(),
         ),
     ]
 }

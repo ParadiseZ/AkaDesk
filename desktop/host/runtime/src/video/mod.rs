@@ -161,6 +161,38 @@ pub fn detect_runtime_video_support() -> VideoRuntimeSupport {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct VideoDecodeRuntimeSupport {
+    pub adapter_name: String,
+    pub has_hevc_hardware_decoder: bool,
+    pub has_h264_hardware_decoder: bool,
+    pub hevc_decoder_name: String,
+    pub h264_decoder_name: String,
+}
+
+impl VideoDecodeRuntimeSupport {
+    pub fn any_hardware_decoder(&self) -> bool {
+        self.has_hevc_hardware_decoder || self.has_h264_hardware_decoder
+    }
+}
+
+#[cfg(windows)]
+pub fn detect_runtime_decode_support() -> VideoDecodeRuntimeSupport {
+    let inventory = host_windows::decode::mf::probe_hardware_decoders();
+    VideoDecodeRuntimeSupport {
+        adapter_name: inventory.adapter_name.clone(),
+        has_hevc_hardware_decoder: inventory.hevc.available,
+        has_h264_hardware_decoder: inventory.h264.available,
+        hevc_decoder_name: inventory.hevc.decoder_name.clone(),
+        h264_decoder_name: inventory.h264.decoder_name.clone(),
+    }
+}
+
+#[cfg(not(windows))]
+pub fn detect_runtime_decode_support() -> VideoDecodeRuntimeSupport {
+    VideoDecodeRuntimeSupport::default()
+}
+
 #[cfg(not(windows))]
 pub fn detect_runtime_video_support() -> VideoRuntimeSupport {
     VideoRuntimeSupport::default()

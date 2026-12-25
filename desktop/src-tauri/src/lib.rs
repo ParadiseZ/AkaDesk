@@ -36,6 +36,9 @@ pub fn run() {
             commands::preview_incoming_request,
             commands::respond_incoming_request,
             commands::disconnect_session,
+            commands::discover_devices,
+            commands::start_controller_session,
+            commands::stop_controller_session,
             commands::export_diagnostics
         ])
         .build(tauri::generate_context!())
@@ -49,24 +52,40 @@ pub fn run() {
 
 fn start_sync_loop(app: tauri::AppHandle, state: Arc<AppState>) {
     std::thread::spawn(move || {
-        let mut retry_delay = 2u64;
+        let mut retry_delay = 1u64;
         loop {
             if state.is_shutting_down() {
                 break;
             }
-            match state.bootstrap_snapshot() {
-                Ok(snapshot) => {
+            match state.connect_event_stream(Duration::from_secs(3)) {
+                Ok((generation, mut client)) => {
                     state.record_connection_state(true);
-                    retry_delay = 2;
-                    let _ = app.emit("shell://state", snapshot);
+                    state.record_host_generation(generation);
+                    retry_delay = 1;
+                    // Push an initial full snapshot once per connected stream, then consume pushed events.
+                    if let Ok(snapshot) = state.bootstrap_snapshot() {
+                        let _ = app.emit("shell://state", snapshot);
+                    }
+                    while !state.is_shutting_down() {
+                        match client.recv_typed_event() {
+                            Ok(event) => {
+                                if let Ok(Some(snapshot)) = state.apply_ipc_event(event) {
+                                    let _ = app.emit("shell://state", snapshot);
+                                }
+                            }
+                            Err(_) => {
+                                break;
+                            }
+                        }
+                    }
                 }
-                Err(_error) => {
+                Err(_) => {
                     state.record_connection_state(false);
                     let _ = app.emit("shell://error", "电脑服务连接中断，正在重新连接");
+                    std::thread::sleep(Duration::from_secs(retry_delay));
                     retry_delay = (retry_delay * 2).min(8);
                 }
             }
-            std::thread::sleep(Duration::from_secs(retry_delay));
         }
     });
 }

@@ -1,7 +1,13 @@
 import { computed, ref } from "vue";
 import { defineStore } from "pinia";
 import { desktopApi } from "@/services/desktopApi";
-import type { HostSettingsInput, ShellSettings, ShellSnapshot } from "@/types/shell";
+import type {
+  DiscoveredDeviceView,
+  HostSettingsInput,
+  ShellSettings,
+  ShellSnapshot,
+  StartControllerInput,
+} from "@/types/shell";
 
 export const useShellStore = defineStore("shell", () => {
   const snapshot = ref<ShellSnapshot | null>(null);
@@ -42,11 +48,20 @@ export const useShellStore = defineStore("shell", () => {
   const refreshTemporaryVerificationCode = () => mutate(() => desktopApi.refreshTemporaryVerificationCode());
   const respondIncomingRequest = (requestId: string, allow: boolean) => mutate(() => desktopApi.respondIncomingRequest(requestId, allow));
   const disconnectSession = () => mutate(() => desktopApi.disconnectSession());
+  const discoverDevices = async (timeoutMs = 1200): Promise<DiscoveredDeviceView[]> => {
+    try { return await desktopApi.discoverDevices(timeoutMs); }
+    catch (error) { errorMessage.value = error instanceof Error ? error.message : String(error); return []; }
+  };
+  const startControllerSession = (request: StartControllerInput) =>
+    mutate(() => desktopApi.startControllerSession(request));
+  const stopControllerSession = (sessionId: string) =>
+    mutate(() => desktopApi.stopControllerSession(sessionId));
+  const controllerSession = computed(() => snapshot.value?.controllerSession ?? null);
   const hostSettings = computed(() => snapshot.value?.hostOverview.settings ?? null);
   const shellSettings = computed(() => snapshot.value?.shellSettings ?? null);
   const messages = computed(() => snapshot.value?.messages ?? []);
   function clearError() { errorMessage.value = ""; }
-  return { snapshot, loading, errorMessage, clearError, hostSettings, shellSettings, messages,
+  return { snapshot, loading, errorMessage, clearError, hostSettings, shellSettings, messages, controllerSession,
     bootstrap, refresh, saveShellSettings, updateHostSettings, refreshTemporaryVerificationCode,
-    respondIncomingRequest, disconnectSession };
+    respondIncomingRequest, disconnectSession, discoverDevices, startControllerSession, stopControllerSession };
 });

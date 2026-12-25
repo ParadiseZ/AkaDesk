@@ -1,10 +1,91 @@
-use crate::generated::v1::{DevicePresence, PlatformKind};
-use mdns_sd::{ServiceDaemon, ServiceInfo};
+use crate::generated::v1::{DeviceIdentity, DevicePresence, PlatformKind};
+use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+use std::time::{Duration, Instant};
 
 pub const AKADESK_SERVICE_TYPE: &str = "_akadesk._tcp.local.";
+
+pub fn browse_presence(timeout: Duration, self_device_id: &str) -> io::Result<Vec<DevicePresence>> {
+    let daemon = ServiceDaemon::new().map_err(to_io_error)?;
+    let receiver = daemon.browse(AKADESK_SERVICE_TYPE).map_err(to_io_error)?;
+    let deadline = Instant::now() + timeout.clamp(Duration::from_millis(200), Duration::from_secs(5));
+    let mut found: HashMap<String, DevicePresence> = HashMap::new();
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match receiver.recv_timeout(remaining.min(Duration::from_millis(150))) {
+            Ok(ServiceEvent::ServiceResolved(info)) => {
+                let device_id = info
+                    .get_property_val_str("device_id")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                if device_id.is_empty() || device_id == self_device_id {
+                    continue;
+                }
+                let lan_address = info
+                    .get_addresses()
+                    .iter()
+                    .find(|ip| ip.is_ipv4())
+                    .or_else(|| info.get_addresses().iter().next())
+                    .map(|ip| ip.to_string())
+                    .unwrap_or_default();
+                if lan_address.is_empty() {
+                    continue;
+                }
+                let control_port = info
+                    .get_property_val_str("control_port")
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(info.get_port() as u32);
+                let platform = match info.get_property_val_str("platform").unwrap_or_default() {
+                    "windows" => PlatformKind::Windows as i32,
+                    "android" => PlatformKind::Android as i32,
+                    "linux" => PlatformKind::Linux as i32,
+                    "macos" => PlatformKind::Macos as i32,
+                    _ => PlatformKind::Unspecified as i32,
+                };
+                let presence = DevicePresence {
+                    identity: Some(DeviceIdentity {
+                        device_id: device_id.clone(),
+                        display_name: info
+                            .get_property_val_str("display_name")
+                            .unwrap_or(&device_id)
+                            .to_string(),
+                        platform,
+                        hostname: info
+                            .get_property_val_str("hostname")
+                            .unwrap_or_default()
+                            .to_string(),
+                        app_version: info
+                            .get_property_val_str("app_version")
+                            .unwrap_or_default()
+                            .to_string(),
+                    }),
+                    lan_address,
+                    control_port,
+                    paired: info
+                        .get_property_val_str("paired")
+                        .is_some_and(|v| v == "true"),
+                    reachable: true,
+                    last_seen_ms: crate::pairing::now_ms(),
+                };
+                found.insert(device_id, presence);
+            }
+            Ok(_) => {}
+            Err(err) if err.to_string().contains("disconnected") => break,
+            Err(_) => {}
+        }
+    }
+    let _ = daemon.shutdown();
+    let mut devices: Vec<DevicePresence> = found.into_values().collect();
+    devices.sort_by(|a, b| {
+        let an = a.identity.as_ref().map(|i| i.display_name.as_str()).unwrap_or("");
+        let bn = b.identity.as_ref().map(|i| i.display_name.as_str()).unwrap_or("");
+        an.cmp(bn)
+    });
+    Ok(devices)
+}
 
 pub fn publish_presence(presence: &DevicePresence) -> io::Result<ServiceDaemon> {
     let daemon = ServiceDaemon::new().map_err(to_io_error)?;

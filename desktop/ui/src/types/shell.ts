@@ -96,6 +96,49 @@ export interface ActiveSessionPresentation {
   startedAtMs: number;
 }
 
+export interface ControllerSessionView {
+  sessionId: string;
+  stateLabel: string;
+  hostDeviceId: string;
+  peerName: string;
+  hostAddress: string;
+  controlPort: number;
+  codecLabel: string;
+  decoderName: string;
+  width: number;
+  height: number;
+  fps: number;
+  framesDecoded: number;
+  packetsReceived: number;
+  packetsLost: number;
+  jitterMs: number;
+  bitrateKbps: number;
+  muted: boolean;
+  relativeMouse: boolean;
+  latestError: string;
+  startedAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface DiscoveredDeviceView {
+  deviceId: string;
+  displayName: string;
+  hostname: string;
+  platform: string;
+  lanAddress: string;
+  controlPort: number;
+  paired: boolean;
+  lastSeenMs: number;
+}
+
+export interface StartControllerInput {
+  hostAddress: string;
+  controlPort?: number;
+  hostDeviceId?: string;
+  accessCode: string;
+  requestedCodec?: "" | "HEVC" | "H264";
+}
+
 export interface ShellSnapshot {
   ready: boolean;
   runtimeStatusLabel: string;
@@ -109,6 +152,7 @@ export interface ShellSnapshot {
   diagnostics: DiagnosticSnapshotView;
   incomingRequest: IncomingRequestPreview | null;
   activeSession: ActiveSessionPresentation | null;
+  controllerSession: ControllerSessionView | null;
   updatedAtMs: number;
 }
 

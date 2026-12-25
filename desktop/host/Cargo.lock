@@ -829,6 +829,7 @@ name = "host-runtime"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "bytes",
  "host-contracts",
  "host-ipc",
  "host-windows",

@@ -1,6 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { HostSettingsInput, ShellSettings, ShellSnapshot } from "@/types/shell";
+import type {
+  DiscoveredDeviceView,
+  HostSettingsInput,
+  ShellSettings,
+  ShellSnapshot,
+  StartControllerInput,
+} from "@/types/shell";
 
 const isTauriRuntime = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 const previewSnapshot: ShellSnapshot = {
@@ -15,7 +21,7 @@ const previewSnapshot: ShellSnapshot = {
     pairedControllerCount: 0, controlPort: 46661, activeControllerDisplayName: null, updatedAtMs: 0 },
   shellSettings: { launchOnStartup: false, minimizeToTray: false, notificationsEnabled: false,
     lastRoute: "/remote", lastRemoteDeviceId: "", lastAccessCode: "" },
-  messages: [], incomingRequest: null, activeSession: null, updatedAtMs: 0,
+  messages: [], incomingRequest: null, activeSession: null, controllerSession: null, updatedAtMs: 0,
   diagnostics: {lastError:null,lastWarning:null,lastDegradedEvent:null,lastDisplayRestoreResult:null,
     lastAudioRestoreResult:null,lastSessionClosedEvent:null,degraded:false,updatedAtMs:0},
 };
@@ -38,6 +44,9 @@ export const desktopApi = {
   respondIncomingRequest: (requestId: string, allow: boolean) =>
     command<ShellSnapshot>("respond_incoming_request", { requestId, allow }),
   disconnectSession: () => command<ShellSnapshot>("disconnect_session"),
+  discoverDevices: (timeoutMs = 1200) => command<DiscoveredDeviceView[]>("discover_devices", { timeoutMs }),
+  startControllerSession: (request: StartControllerInput) => command<ShellSnapshot>("start_controller_session", { request }),
+  stopControllerSession: (sessionId: string) => command<ShellSnapshot>("stop_controller_session", { sessionId }),
   exportDiagnostics: () => command<string>("export_diagnostics"),
   async onShellError(listener: (error: string) => void): Promise<UnlistenFn> {
     return isTauriRuntime ? listen<string>("shell://error", event => listener(event.payload)) : () => {};

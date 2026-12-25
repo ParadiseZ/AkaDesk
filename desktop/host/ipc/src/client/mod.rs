@@ -20,6 +20,15 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug)]
+pub enum IpcEvent {
+    RuntimeStatus(RuntimeStatusChanged),
+    CapabilitySnapshot(CapabilitySnapshotChanged),
+    HostOverview(crate::types::HostOverviewChanged),
+    Diagnostics(crate::types::DiagnosticsChanged),
+    ControllerSession(crate::types::ControllerSessionChanged),
+}
+
+#[derive(Debug)]
 pub struct IpcClient {
     stream: Stream,
     request_counter: u64,
@@ -84,6 +93,15 @@ impl IpcClient {
             let envelope = read_envelope(&mut self.stream)?;
             if envelope.kind == IpcMessageKind::Event as i32 {
                 return Ok(envelope);
+            }
+        }
+    }
+
+    pub fn recv_typed_event(&mut self) -> io::Result<IpcEvent> {
+        loop {
+            let envelope = self.recv_event()?;
+            if let Some(event) = decode_typed_event(envelope)? {
+                return Ok(event);
             }
         }
     }
@@ -157,6 +175,49 @@ impl IpcClient {
             GET_DIAGNOSTICS,
             DIAGNOSTICS_RESPONSE,
             GetDiagnosticsRequest {},
+        )
+    }
+
+    pub fn discover_devices(
+        &mut self,
+        timeout_ms: u32,
+    ) -> io::Result<crate::types::DiscoverDevicesResponse> {
+        self.request_response(
+            crate::types::DISCOVER_DEVICES,
+            crate::types::DISCOVER_DEVICES_RESPONSE,
+            crate::types::DiscoverDevicesRequest { timeout_ms },
+        )
+    }
+
+    pub fn get_controller_session(
+        &mut self,
+    ) -> io::Result<crate::types::ControllerSessionResponse> {
+        self.request_response(
+            crate::types::GET_CONTROLLER_SESSION,
+            crate::types::CONTROLLER_SESSION_RESPONSE,
+            crate::types::GetControllerSessionRequest {},
+        )
+    }
+
+    pub fn start_controller_session(
+        &mut self,
+        request: crate::types::StartControllerSessionRequest,
+    ) -> io::Result<crate::types::StartControllerSessionResponse> {
+        self.request_response(
+            crate::types::START_CONTROLLER_SESSION,
+            crate::types::START_CONTROLLER_SESSION_RESPONSE,
+            request,
+        )
+    }
+
+    pub fn stop_controller_session(
+        &mut self,
+        session_id: String,
+    ) -> io::Result<crate::types::StopControllerSessionResponse> {
+        self.request_response(
+            crate::types::STOP_CONTROLLER_SESSION,
+            crate::types::STOP_CONTROLLER_SESSION_RESPONSE,
+            crate::types::StopControllerSessionRequest { session_id },
         )
     }
 
@@ -271,6 +332,61 @@ impl<T: Write> Write for DeadlineIo<T> {
 #[cfg(test)]
 mod timeout_tests {
     use super::*;
+
+    #[test]
+    fn typed_event_decoder_routes_every_known_event_type() {
+        let decode = |msg_type: &str, payload: Vec<u8>| {
+            let env = IpcEnvelope {
+                request_id: "ev".into(),
+                kind: IpcMessageKind::Event as i32,
+                message_type: msg_type.into(),
+                payload,
+                timestamp_ms: 0,
+            };
+            decode_typed_event(env)
+        };
+        assert!(matches!(
+            decode(
+                crate::types::RUNTIME_STATUS_CHANGED,
+                RuntimeStatusChanged::default().encode_to_vec()
+            )
+            .unwrap(),
+            Some(IpcEvent::RuntimeStatus(_))
+        ));
+        assert!(matches!(
+            decode(
+                crate::types::CAPABILITY_SNAPSHOT_CHANGED,
+                CapabilitySnapshotChanged::default().encode_to_vec()
+            )
+            .unwrap(),
+            Some(IpcEvent::CapabilitySnapshot(_))
+        ));
+        assert!(matches!(
+            decode(
+                crate::types::HOST_OVERVIEW_CHANGED,
+                crate::types::HostOverviewChanged::default().encode_to_vec()
+            )
+            .unwrap(),
+            Some(IpcEvent::HostOverview(_))
+        ));
+        assert!(matches!(
+            decode(
+                crate::types::DIAGNOSTICS_CHANGED,
+                crate::types::DiagnosticsChanged::default().encode_to_vec()
+            )
+            .unwrap(),
+            Some(IpcEvent::Diagnostics(_))
+        ));
+        assert!(matches!(
+            decode(
+                crate::types::CONTROLLER_SESSION_CHANGED,
+                crate::types::ControllerSessionChanged::default().encode_to_vec()
+            )
+            .unwrap(),
+            Some(IpcEvent::ControllerSession(_))
+        ));
+        assert!(decode("UnknownEvent", Vec::new()).unwrap().is_none());
+    }
     #[test]
     fn partial_reads_survive_would_block_and_silent_reads_expire() {
         struct Fragmented {
@@ -305,6 +421,32 @@ mod timeout_tests {
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(started.elapsed() < Duration::from_millis(200));
     }
+}
+
+fn decode_typed_event(envelope: IpcEnvelope) -> io::Result<Option<IpcEvent>> {
+    let decode_err = |err: prost::DecodeError| {
+        io::Error::new(io::ErrorKind::InvalidData, err.to_string())
+    };
+    let event = match envelope.message_type.as_str() {
+        crate::types::RUNTIME_STATUS_CHANGED => IpcEvent::RuntimeStatus(
+            RuntimeStatusChanged::decode(&envelope.payload[..]).map_err(decode_err)?,
+        ),
+        crate::types::CAPABILITY_SNAPSHOT_CHANGED => IpcEvent::CapabilitySnapshot(
+            CapabilitySnapshotChanged::decode(&envelope.payload[..]).map_err(decode_err)?,
+        ),
+        crate::types::HOST_OVERVIEW_CHANGED => IpcEvent::HostOverview(
+            crate::types::HostOverviewChanged::decode(&envelope.payload[..]).map_err(decode_err)?,
+        ),
+        crate::types::DIAGNOSTICS_CHANGED => IpcEvent::Diagnostics(
+            crate::types::DiagnosticsChanged::decode(&envelope.payload[..]).map_err(decode_err)?,
+        ),
+        crate::types::CONTROLLER_SESSION_CHANGED => IpcEvent::ControllerSession(
+            crate::types::ControllerSessionChanged::decode(&envelope.payload[..])
+                .map_err(decode_err)?,
+        ),
+        _ => return Ok(None),
+    };
+    Ok(Some(event))
 }
 
 fn socket_path(socket_name: &str) -> PathBuf {

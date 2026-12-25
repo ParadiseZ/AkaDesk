@@ -118,3 +118,25 @@ pub trait VideoEncodePort {
     ) -> HostResult<()>;
     async fn stop_video_encoder(&self, handle: &VideoEncoderHandle) -> HostResult<()>;
 }
+
+#[derive(Debug, Clone, Default)]
+pub struct VideoDecoderDescriptor {
+    pub decoder_id: String,
+    pub codec: VideoCodec,
+    pub implementation: CodecImplementation,
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DecodedVideoFrameMeta {
+    pub codec: VideoCodec,
+    pub width: u32,
+    pub height: u32,
+    pub timestamp_ms: TimestampMs,
+}
+
+pub trait VideoDecodePort {
+    async fn list_video_decoders(&self) -> HostResult<Vec<VideoDecoderDescriptor>>;
+    async fn prepare_video_decoder(&self, codec: VideoCodec) -> HostResult<VideoDecoderDescriptor>;
+    async fn stop_video_decoder(&self) -> HostResult<()>;
+}

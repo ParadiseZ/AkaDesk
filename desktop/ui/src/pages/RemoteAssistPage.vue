@@ -1,14 +1,15 @@
 <script setup lang="ts">
-import { computed } from "vue";
-import { Copy, EllipsisVertical, RefreshCcw } from "lucide-vue-next";
+import { computed, ref } from "vue";
+import { Copy, EllipsisVertical, RefreshCcw, Radar, MonitorUp } from "lucide-vue-next";
 import type { AcceptableValue } from "reka-ui";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useShellStore } from "@/stores/shell";
-import type { HostSettingsInput, VerificationMode } from "@/types/shell";
+import type { DiscoveredDeviceView, HostSettingsInput, VerificationMode } from "@/types/shell";
 
 const store = useShellStore();
 const verificationOptions = [
@@ -38,6 +39,49 @@ async function copyLocalDeviceInfo() {
   try { await navigator.clipboard.writeText('设备 ID: ' + hostIdentity.value.deviceId + '\n验证码: ' + code); }
   catch { store.errorMessage = "无法复制，请手动选中设备 ID 和验证码"; }
 }
+
+const remoteAddress = ref("");
+const remotePort = ref("46661");
+const remoteDeviceId = ref("");
+const remoteAccessCode = ref("");
+const remoteCodec = ref<"HEVC" | "H264">("HEVC");
+const discovering = ref(false);
+const discoveredDevices = ref<DiscoveredDeviceView[]>([]);
+const activeCtrl = computed(() => store.controllerSession);
+const ctrlActive = computed(() => {
+  const state = activeCtrl.value?.stateLabel;
+  return Boolean(state && ["CONNECTING", "PAIRING", "NEGOTIATING", "PREPARING", "STREAMING"].includes(state));
+});
+
+async function scanLanDevices() {
+  if (!store.snapshot?.ready || discovering.value) return;
+  discovering.value = true;
+  try { discoveredDevices.value = await store.discoverDevices(1200); }
+  finally { discovering.value = false; }
+}
+function selectDiscoveredDevice(device: DiscoveredDeviceView) {
+  remoteAddress.value = device.lanAddress;
+  remotePort.value = String(device.controlPort || 46661);
+  remoteDeviceId.value = device.deviceId;
+}
+function onCodecPrefChange(value: AcceptableValue) {
+  if (typeof value === "string") remoteCodec.value = value as "HEVC" | "H264";
+}
+function connectRemoteDesktop() {
+  const addr = remoteAddress.value.trim();
+  if (!addr) { store.errorMessage = "请输入目标电脑 IP 或先扫描局域网设备"; return; }
+  const port = Number.parseInt(remotePort.value, 10) || 46661;
+  void store.startControllerSession({
+    hostAddress: addr,
+    controlPort: port,
+    hostDeviceId: remoteDeviceId.value.trim() || undefined,
+    accessCode: remoteAccessCode.value.trim(),
+    requestedCodec: remoteCodec.value,
+  });
+}
+function disconnectRemoteDesktop() {
+  if (activeCtrl.value?.sessionId) void store.stopControllerSession(activeCtrl.value.sessionId);
+}
 </script>
 
 <template>
@@ -51,6 +95,7 @@ async function copyLocalDeviceInfo() {
       <Tabs default-value="remote-assist" class="grid gap-4">
         <TabsList class="h-auto gap-0 border-slate-300">
           <TabsTrigger value="remote-assist" class="h-11 px-5 data-[state=active]:border-sky-500 data-[state=active]:text-slate-900">远程协助</TabsTrigger>
+          <TabsTrigger value="control-remote" class="h-11 px-5 data-[state=active]:border-sky-500 data-[state=active]:text-slate-900">控制其他电脑</TabsTrigger>
         </TabsList>
 
         <TabsContent value="remote-assist" class="mt-0">
@@ -134,8 +179,108 @@ async function copyLocalDeviceInfo() {
             </section>
 
             <section class="px-5 py-4 text-sm text-slate-500">
-              支持 Android 查看电脑画面、接收电脑声音、操作鼠标键盘和调整显示设置。
+              支持 Android 与 Windows 原生主控查看电脑画面、接收电脑声音、操作鼠标键盘和调整显示设置。
             </section>
+          </div>
+        </TabsContent>
+
+        <TabsContent value="control-remote" class="mt-0">
+          <div class="grid gap-4">
+            <div class="border border-slate-300 bg-white">
+              <section class="flex items-center justify-between border-b border-slate-300 px-5 py-4">
+                <div>
+                  <div class="text-sm font-medium">发起原生远控会话</div>
+                  <p class="mt-1 text-xs text-slate-500">由原生核心拉起独立 D3D11 硬件解码窗口，UI 不参与编解码与输入捕获。</p>
+                </div>
+                <Button variant="outline" class="h-9 rounded-none border-slate-300 px-3" :disabled="!store.snapshot?.ready || discovering" @click="scanLanDevices">
+                  <Radar class="mr-2 size-4" />
+                  {{ discovering ? "扫描中…" : "扫描局域网" }}
+                </Button>
+              </section>
+
+              <section v-if="discoveredDevices.length > 0" class="border-b border-slate-300 px-5 py-3">
+                <div class="mb-2 text-xs text-slate-500">已发现设备</div>
+                <div class="grid gap-2 md:grid-cols-2">
+                  <button
+                    v-for="device in discoveredDevices"
+                    :key="device.deviceId"
+                    type="button"
+                    class="flex items-center justify-between border border-slate-300 px-3 py-2 text-left text-sm hover:bg-slate-50"
+                    @click="selectDiscoveredDevice(device)"
+                  >
+                    <div class="min-w-0">
+                      <div class="truncate font-medium">{{ device.displayName || device.hostname }}</div>
+                      <div class="truncate font-mono text-xs text-slate-500">{{ device.lanAddress }}:{{ device.controlPort }} · {{ device.platform }}</div>
+                    </div>
+                    <span class="shrink-0 text-xs text-sky-600">填入</span>
+                  </button>
+                </div>
+              </section>
+
+              <section class="grid gap-3 px-5 py-4 md:grid-cols-[minmax(180px,1.2fr)_100px_140px_160px_140px]">
+                <div>
+                  <div class="text-xs text-slate-500">目标 IP / 主机名</div>
+                  <Input v-model="remoteAddress" placeholder="例如 192.168.123.100" class="mt-2 h-9 rounded-none border-slate-300" />
+                </div>
+                <div>
+                  <div class="text-xs text-slate-500">端口</div>
+                  <Input v-model="remotePort" placeholder="46661" class="mt-2 h-9 rounded-none border-slate-300 font-mono" />
+                </div>
+                <div>
+                  <div class="text-xs text-slate-500">验证码</div>
+                  <Input v-model="remoteAccessCode" placeholder="临时/自定义码" class="mt-2 h-9 rounded-none border-slate-300 font-mono" />
+                </div>
+                <div>
+                  <div class="text-xs text-slate-500">视频编码</div>
+                  <Select :model-value="remoteCodec" @update:model-value="onCodecPrefChange">
+                    <SelectTrigger class="mt-2 h-9 w-full rounded-none border-slate-300 bg-white">
+                      <SelectValue>{{ remoteCodec === 'H264' ? '强制 H.264 硬解' : 'HEVC 优先' }}</SelectValue>
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="HEVC">HEVC 优先</SelectItem>
+                      <SelectItem value="H264">强制 H.264 硬解</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div class="flex items-end">
+                  <Button
+                    v-if="!ctrlActive"
+                    class="h-9 w-full rounded-none bg-sky-600 text-white hover:bg-sky-700"
+                    :disabled="!store.snapshot?.ready"
+                    @click="connectRemoteDesktop"
+                  >
+                    <MonitorUp class="mr-2 size-4" />
+                    连接
+                  </Button>
+                  <Button
+                    v-else
+                    variant="outline"
+                    class="h-9 w-full rounded-none border-red-300 text-red-700 hover:bg-red-50"
+                    @click="disconnectRemoteDesktop"
+                  >
+                    断开
+                  </Button>
+                </div>
+              </section>
+            </div>
+
+            <div v-if="activeCtrl" class="border border-slate-300 bg-white px-5 py-4">
+              <div class="flex items-center justify-between">
+                <div>
+                  <div class="text-sm font-medium">{{ activeCtrl.peerName || activeCtrl.hostAddress }} · {{ activeCtrl.stateLabel }}</div>
+                  <p class="mt-1 font-mono text-xs text-slate-500">
+                    {{ activeCtrl.codecLabel || '--' }} ({{ activeCtrl.decoderName || '--' }}) · {{ activeCtrl.width }}x{{ activeCtrl.height }} · {{ activeCtrl.fps }} fps · 已解码 {{ activeCtrl.framesDecoded }} 帧 · 丢包 {{ activeCtrl.packetsLost }}/{{ activeCtrl.packetsReceived }} · {{ activeCtrl.bitrateKbps }} kbps
+                  </p>
+                  <p v-if="activeCtrl.latestError" class="mt-1 text-xs text-red-600">{{ activeCtrl.latestError }}</p>
+                </div>
+                <div class="text-xs text-slate-500">
+                  {{ activeCtrl.relativeMouse ? '相对鼠标已锁定' : '绝对鼠标' }} · {{ activeCtrl.muted ? '已静音' : '声音开启' }}
+                </div>
+              </div>
+              <p class="mt-2 text-xs text-slate-500">
+                原生窗口快捷键：Ctrl+Alt+Shift+Q 断开 · M 静音 · R 相对鼠标 · F 全屏 · K 请求关键帧
+              </p>
+            </div>
           </div>
         </TabsContent>
 

@@ -203,3 +203,84 @@ message DiagnosticsChanged {
   repeated DiagnosticEvent entries = 1;
   optional DiagnosticSnapshot snapshot = 2;
 }
+
+message DiscoveredDeviceSnapshot {
+  string device_id = 1;
+  string display_name = 2;
+  string hostname = 3;
+  string platform = 4;
+  string lan_address = 5;
+  uint32 control_port = 6;
+  bool paired = 7;
+  int64 last_seen_ms = 8;
+}
+
+message DiscoverDevicesRequest {
+  uint32 timeout_ms = 1;
+}
+
+message DiscoverDevicesResponse {
+  repeated DiscoveredDeviceSnapshot devices = 1;
+  optional ErrorInfo error = 2;
+}
+
+message ControllerSessionSnapshot {
+  string session_id = 1;
+  string state_label = 2;
+  string host_device_id = 3;
+  string peer_name = 4;
+  string host_address = 5;
+  uint32 control_port = 6;
+  string codec_label = 7;
+  string decoder_name = 8;
+  uint32 width = 9;
+  uint32 height = 10;
+  uint32 fps = 11;
+  uint64 frames_decoded = 12;
+  uint64 packets_received = 13;
+  uint64 packets_lost = 14;
+  double jitter_ms = 15;
+  uint32 bitrate_kbps = 16;
+  bool muted = 17;
+  bool relative_mouse = 18;
+  string latest_error = 19;
+  int64 started_at_ms = 20;
+  int64 updated_at_ms = 21;
+}
+
+message StartControllerSessionRequest {
+  string host_address = 1;
+  uint32 control_port = 2;
+  string host_device_id = 3;
+  string access_code = 4;
+  string requested_codec = 5; // "", "HEVC", or "H264"
+}
+
+message StartControllerSessionResponse {
+  string session_id = 1;
+  bool accepted = 2;
+  optional ControllerSessionSnapshot session = 3;
+  optional ErrorInfo error = 4;
+}
+
+message StopControllerSessionRequest {
+  string session_id = 1;
+}
+
+message StopControllerSessionResponse {
+  string session_id = 1;
+  bool stopped = 2;
+  optional ErrorInfo error = 3;
+}
+
+message GetControllerSessionRequest {
+}
+
+message ControllerSessionResponse {
+  optional ControllerSessionSnapshot session = 1;
+  optional ErrorInfo error = 2;
+}
+
+message ControllerSessionChanged {
+  optional ControllerSessionSnapshot session = 1;
+}

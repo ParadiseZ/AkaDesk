@@ -2,6 +2,7 @@ pub mod approval;
 pub mod audio;
 pub mod auth;
 pub mod control;
+pub mod controller;
 pub mod diagnostics;
 pub mod discovery;
 pub mod display;

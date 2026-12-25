@@ -1,6 +1,6 @@
 use crate::state::{
-    AppState, HostSettingsInput, RemoteConnectRequest, ShellActionReceipt, ShellSettings,
-    ShellSnapshot,
+    AppState, DiscoveredDeviceView, HostSettingsInput, RemoteConnectRequest, ShellActionReceipt,
+    ShellSettings, ShellSnapshot, StartControllerInput,
 };
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
@@ -109,6 +109,42 @@ pub fn disconnect_session(
     snapshot_command(&app, state, "DISCONNECT_SESSION_FAILED", |app_state| {
         app_state.disconnect_session()
     })
+}
+
+#[tauri::command]
+pub fn discover_devices(
+    state: State<Arc<AppState>>,
+    timeout_ms: Option<u32>,
+) -> Result<Vec<DiscoveredDeviceView>, String> {
+    state.discover_devices(timeout_ms.unwrap_or(1_200))
+}
+
+#[tauri::command]
+pub fn start_controller_session(
+    app: AppHandle,
+    state: State<Arc<AppState>>,
+    request: StartControllerInput,
+) -> Result<ShellSnapshot, String> {
+    snapshot_command(
+        &app,
+        state,
+        "CONTROLLER_START_FAILED",
+        move |app_state| app_state.start_controller_session(request),
+    )
+}
+
+#[tauri::command]
+pub fn stop_controller_session(
+    app: AppHandle,
+    state: State<Arc<AppState>>,
+    session_id: String,
+) -> Result<ShellSnapshot, String> {
+    snapshot_command(
+        &app,
+        state,
+        "CONTROLLER_STOP_FAILED",
+        move |app_state| app_state.stop_controller_session(&session_id),
+    )
 }
 
 fn emit_snapshot(app: &AppHandle, snapshot: &ShellSnapshot) {
